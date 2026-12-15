@@ -462,6 +462,16 @@ func TestHailuoQueryRequestEndpointByModel(t *testing.T) {
 			want: "https://api.minimax.example/v2/query/video_generation/t1",
 		},
 		{
+			name: "an opaque upstream ID keeps the original H3 query route",
+			ctx:  map[string]any{"taskId": "t1", "model": "MiniMax-H3", "upstreamModel": "endpoint-42"},
+			want: "https://api.minimax.example/v2/query/video_generation/t1",
+		},
+		{
+			name: "a recognized upstream model takes precedence over the original model",
+			ctx:  map[string]any{"taskId": "t1", "model": "MiniMax-H3", "upstreamModel": "minimax-hailuo-2.3"},
+			want: "https://api.minimax.example/v1/query/video_generation?task_id=t1",
+		},
+		{
 			name: "a New API gateway serves H3 on the prefixed v2 route",
 			ctx:  map[string]any{"taskId": "t1", "upstreamModel": "MiniMax-H3", "upstream": map[string]any{"kind": "new_api"}},
 			want: "https://api.minimax.example/hailuo/v2/query/video_generation/t1",
@@ -667,6 +677,14 @@ func TestHailuoParseSubmitResponse(t *testing.T) {
 			map[string]any{"body": map[string]any{"task_id": "h3-1"}})
 		assert.Equal(t, "h3-1", parsed["taskId"])
 	})
+	t.Run("H3 mapped to an endpoint ID keeps the v2 response format", func(t *testing.T) {
+		ctx := map[string]any{"model": "MiniMax-H3", "upstreamModel": "endpoint-42"}
+		parsed := callHailuoHook(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": map[string]any{"task_id": "h3-1"}})
+		assert.Equal(t, "h3-1", parsed["taskId"])
+		_, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", ctx,
+			map[string]any{"body": map[string]any{"type": "error", "error": map[string]any{"message": "invalid content", "http_code": "400"}}})
+		require.ErrorContains(t, err, "invalid content")
+	})
 	t.Run("H3 rejection reports the envelope message", func(t *testing.T) {
 		_, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{"upstreamModel": "MiniMax-H3"},
 			map[string]any{"body": map[string]any{"base_resp": map[string]any{"status_code": 2013, "status_msg": "invalid params"}}})
@@ -701,21 +719,29 @@ func TestHailuoParseSubmitResponse(t *testing.T) {
 // duration on the OpenAI Video path before the request is ever built.
 func TestHailuoH3PassesOpenAIVideoDecode(t *testing.T) {
 	plugin := loadHailuoPlugin(t)
-	value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"},
-		map[string]any{
-			"body":          map[string]any{"kind": "json", "value": map[string]any{"model": "MiniMax-H3", "prompt": "p", "seconds": 12, "size": "2K"}},
-			"model":         "MiniMax-H3",
-			"upstreamModel": "MiniMax-H3",
+	for _, upstream := range []string{"MiniMax-H3", "endpoint-42"} {
+		t.Run(upstream, func(t *testing.T) {
+			ctx := map[string]any{
+				"body":          map[string]any{"kind": "json", "value": map[string]any{"model": "MiniMax-H3", "prompt": "p", "seconds": 12, "size": "2K"}},
+				"model":         "MiniMax-H3",
+				"upstreamModel": upstream,
+			}
+			value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, ctx)
+			require.NoError(t, err)
+			intent := decodePluginValue(t, value)
+			assert.Equal(t, "submit", intent["kind"])
+			requestBody, ok := intent["requestBody"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, float64(12), requestBody["duration"])
+			driver := hailuoH3SubmitContext(requestBody)
+			driver["upstreamModel"] = upstream
+			sent := callHailuoHook(t, plugin, "buildSubmitRequest", driver)
+			assert.Equal(t, "https://api.minimax.example/v2/video_generation", sent["url"])
+			body, ok := sent["body"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, upstream, body["model"])
 		})
-	require.NoError(t, err)
-	encoded, err := common.Marshal(value)
-	require.NoError(t, err)
-	var intent map[string]any
-	require.NoError(t, common.Unmarshal(encoded, &intent))
-	assert.Equal(t, "submit", intent["kind"])
-	requestBody, ok := intent["requestBody"].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, float64(12), requestBody["duration"])
+	}
 }
 
 // A New API channel reaches this plugin on another gateway. The downstream
@@ -916,6 +942,19 @@ func TestHailuoThroughNewAPIGateway(t *testing.T) {
 			wantURL   string
 			wantFacts map[string]any
 		}{
+			{
+				name: "H3 with an opaque upstream ID", decoder: "createH3Task", wantURL: "/v2/video_generation", upstream: "endpoint-42",
+				body: map[string]any{"model": "MiniMax-H3", "duration": 6, "resolution": "2K", "content": []any{
+					map[string]any{"type": "text", "text": "p"},
+					map[string]any{"type": "image_url", "role": "first_frame", "image_url": map[string]any{"url": "https://cdn.example/frame.png"}},
+				}},
+				wantFacts: map[string]any{"seconds": float64(6), "resolution": "2K", "input_images": float64(1), "input_video_seconds": float64(0)},
+			},
+			{
+				name: "v1 with an opaque upstream ID", decoder: "createTask", wantURL: "/v1/video_generation", upstream: "endpoint-23",
+				body:      map[string]any{"model": "MiniMax-Hailuo-2.3", "prompt": "p", "duration": 10},
+				wantFacts: map[string]any{"seconds": float64(10), "resolution": "768P", "input_images": float64(0), "input_video_seconds": float64(0)},
+			},
 			{
 				name: "H3 audio reference", decoder: "createH3Task", wantURL: "/v2/video_generation",
 				body: map[string]any{"model": "MiniMax-H3", "duration": 6, "resolution": "2K", "content": []any{

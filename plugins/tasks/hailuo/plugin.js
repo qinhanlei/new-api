@@ -104,7 +104,7 @@ export const meta = {
     en: "MiniMax Hailuo video generation (text-to-video, image-to-video, and MiniMax-H3 multimodal reference)",
     zh: "MiniMax 海螺视频生成（文生视频、图生视频、MiniMax-H3 多模态参考生视频）",
   },
-  version: "1.5.0",
+  version: "1.5.1",
   author: { name: "QuantumNous" },
   channelTypes: [35],
   models: H3_MODELS.concat(V1_MODELS),
@@ -296,6 +296,19 @@ const H3_MAX_REFERENCE_IMAGES = 9;
 const H3_MAX_REFERENCE_VIDEOS = 3;
 const H3_MAX_REFERENCE_AUDIOS = 3;
 const H3_MAX_INPUT_VIDEO_SECONDS = 15;
+
+// A channel can map a declared model to an opaque endpoint ID. Match the
+// host's usage profile order, keeping the actual upstream name on the wire.
+function profileModel(ctx) {
+  const origin = ctx.model || (ctx.requestBody || {}).model;
+  for (const name of [ctx.upstreamModel, origin]) {
+    if (!name) continue;
+    const folded = name.toLowerCase();
+    const declared = meta.models.find((model) => model.toLowerCase() === folded);
+    if (declared) return declared;
+  }
+  return ctx.upstreamModel || origin;
+}
 
 // MiniMax-H3 speaks the /v2 video generation contract: a multimodal `content`
 // array instead of flat frame fields, an explicit `ratio`, 768P/2K resolutions,
@@ -655,15 +668,16 @@ export const native = {
 
 export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody || {};
-  const model = ctx.upstreamModel;
+  const model = profileModel(ctx);
+  const upstreamModel = ctx.upstreamModel || ctx.model;
   const metadata = req.metadata || {};
   if (isH3(model)) {
     const h3 = h3Request(req, model);
     const content = h3.content;
     const h3Body = req.vendorBody
-      ? Object.assign({}, req.vendorBody, { model: model })
+      ? Object.assign({}, req.vendorBody, { model: upstreamModel })
       : Object.assign(
-          { model: model, content: content, resolution: h3.resolution, duration: h3.duration, ratio: h3Ratio(req, content) },
+          { model: upstreamModel, content: content, resolution: h3.resolution, duration: h3.duration, ratio: h3Ratio(req, content) },
           definedFields(metadata, H3_METADATA_FIELDS)
         );
     return {
@@ -679,11 +693,11 @@ export function buildSubmitRequest(ctx) {
     const vendorBody = req.vendorBody;
     const duration = vendorBody.duration === undefined || vendorBody.duration === null ? undefined : Number(vendorBody.duration);
     validateHailuoCombo(model, duration, undefined, hasHailuoImage({ metadata: vendorBody }, false));
-    body = Object.assign({}, vendorBody, { model: model });
+    body = Object.assign({}, vendorBody, { model: upstreamModel });
   } else {
     body = Object.assign(
       {
-        model: model,
+        model: upstreamModel,
         prompt: req.prompt || undefined,
         duration: outboundDuration(req),
         resolution: outboundResolution(req, model),
@@ -702,14 +716,15 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, resp) {
   const body = resp.body || {};
-  const apiError = isH3(ctx.upstreamModel) ? h3APIError(body) : null;
+  const v2 = isH3(profileModel(ctx));
+  const apiError = v2 ? h3APIError(body) : null;
   if (apiError) throw new Error(apiError.message);
   const base = body.base_resp;
   // /v1 always wraps the create response in a base_resp envelope; /v2 returns a
   // bare task_id and only adds base_resp when the call is rejected.
   if (base) {
     if (base.status_code !== 0) throw new Error(base.status_msg || "hailuo submit failed");
-  } else if (!isH3(ctx.upstreamModel)) {
+  } else if (!v2) {
     throw new Error("hailuo submit failed");
   }
   if (!body.task_id) throw new Error("missing task_id");
@@ -719,7 +734,7 @@ export function parseSubmitResponse(ctx, resp) {
 export function extractUsage(ctx) {
   if (ctx.usagePurpose === "billing_ratios") return null;
   const req = ctx.requestBody || {};
-  const model = ctx.upstreamModel || req.model;
+  const model = profileModel(ctx);
   if (isH3(model)) {
     const h3 = h3Request(req, model);
     const content = h3.content;
@@ -747,7 +762,7 @@ export function buildQueryRequest(ctx) {
   // persisted task properties.
   const taskID = encodeURIComponent(ctx.taskId);
   let path = "/v1/query/video_generation?task_id=" + taskID;
-  if (isH3(ctx.upstreamModel || ctx.model)) path = "/v2/query/video_generation/" + taskID;
+  if (isH3(profileModel(ctx))) path = "/v2/query/video_generation/" + taskID;
   else if (viaGateway(ctx)) path = "/v1/query/video_generation/" + taskID;
   return {
     url: apiRoot(ctx) + path,
@@ -1012,7 +1027,7 @@ protocols.openai_video = {
     }
     const hasImage = hasHailuoImage(req, hasInputReferenceFile);
     const duration = req.duration === undefined ? undefined : Number(req.duration);
-    const comboModel = ctx.upstreamModel || ctx.model;
+    const comboModel = profileModel(ctx);
     validateHailuoCombo(comboModel, duration, outboundResolution(req, comboModel), hasImage);
     // vendorBody carries a native request's own body; clients of this protocol cannot set it.
     delete req.vendorBody;
