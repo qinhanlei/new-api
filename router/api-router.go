@@ -150,6 +150,9 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.DELETE("/oauth/bindings/:provider_id", controller.UnbindCustomOAuth)
 			}
 
+			userRoute.GET("/:id/billing_rates", middleware.RootAuth(), middleware.DisableCache(), controller.GetBillingRates)
+			userRoute.PATCH("/:id/billing_rates", middleware.RootAuth(), middleware.DisableCache(), controller.UpdateBillingRates)
+
 			adminRoute := userRoute.Group("/")
 			adminRoute.Use(middleware.AdminAuth())
 			{
@@ -212,12 +215,18 @@ func SetApiRouter(router *gin.Engine) {
 		optionRoute := apiRouter.Group("/option")
 		optionRoute.Use(middleware.RootAuth())
 		{
+			optionRoute.GET("/asset_storage", middleware.DisableCache(), controller.GetAssetStorage)
+			optionRoute.POST("/asset_storage/secret", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetAssetStorageSecret)
+			optionRoute.PUT("/asset_storage", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateAssetStorage)
+			optionRoute.POST("/asset_storage/test", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.TestAssetStorage)
 			optionRoute.GET("/", controller.GetOptions)
 			optionRoute.GET("/request_policy", controller.GetRequestPolicy)
 			optionRoute.PATCH("/request_policy", controller.UpdateRequestPolicy)
 			optionRoute.PUT("/", controller.UpdateOption)
 			optionRoute.PUT("/passkey/domains", controller.UpdatePasskeyDomains)
 			optionRoute.GET("/model_pricing", controller.GetModelPricingConfig)
+			optionRoute.GET("/billing_rates", middleware.DisableCache(), controller.GetBillingRates)
+			optionRoute.PATCH("/billing_rates", middleware.DisableCache(), controller.UpdateBillingRates)
 			optionRoute.GET("/model_pricing/issues", controller.GetModelPricingIssues)
 			optionRoute.PATCH("/model_pricing", controller.UpdateModelPricingConfig)
 			optionRoute.POST("/model_pricing/convert", controller.PreviewModelPricingConversion)
@@ -288,6 +297,7 @@ func SetApiRouter(router *gin.Engine) {
 			requestPluginRoute.POST("/dry_run", controller.DryRunRequestPlugins)
 		}
 		registerChannelRoutes(apiRouter)
+		registerAssetManagementRoutes(apiRouter)
 		registerAuthzRoutes(apiRouter)
 		tokenRoute := apiRouter.Group("/token")
 		tokenRoute.Use(middleware.UserAuth())

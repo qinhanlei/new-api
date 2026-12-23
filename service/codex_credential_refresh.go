@@ -91,10 +91,17 @@ func RefreshCodexChannelCredential(ctx context.Context, channelID int, opts Code
 		return nil, nil, err
 	}
 
-	if err := model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("key", string(encoded)).Error; err != nil {
+	stored, err := model.UpdateChannelLocked(ch.Id, func(current *model.Channel) error {
+		if current.Key != ch.Key {
+			return model.ErrChannelKeyChanged
+		}
+		current.Key = string(encoded)
+		return nil
+	})
+	if err != nil {
 		return nil, nil, err
 	}
-	model.BumpSyncTopic(model.SyncTopicChannels)
+	ch = stored
 
 	if opts.ResetCaches {
 		model.InitChannelCache()

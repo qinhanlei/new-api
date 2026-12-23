@@ -156,7 +156,7 @@ const PRICE_SORTS: Partial<
 }
 
 /**
- * Base USD price shown on the model card: input/output per 1M tokens, request
+ * Base USD price behind the model card: input/output per 1M tokens, request
  * per call (task models use their first usage example). Undefined when the
  * model has no price of that kind.
  */
@@ -221,9 +221,18 @@ export function sortModels(
 
   const priceSort = PRICE_SORTS[sortBy as SortOption]
   if (priceSort) {
-    // Extracting the price parses the billing expression, so compute once
+    // Expression entries and task example totals retain their base numeric
+    // values. Apply the effective rate once to sort every pricing mode by
+    // the displayed price without parsing formatted currency.
     const price = new Map(
-      sorted.map((m) => [m, getSortPrice(m, priceSort.kind)])
+      sorted.map((model) => {
+        const basePrice = getBaseSortPrice(model, priceSort.kind)
+        const effectivePrice =
+          basePrice === undefined
+            ? undefined
+            : basePrice * getDisplayGroupRatio(model, selectedGroup)
+        return [model, effectivePrice]
+      })
     )
     // Models without this kind of price stay last in both directions
     sorted.sort((a, b) => {

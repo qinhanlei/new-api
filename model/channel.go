@@ -362,6 +362,20 @@ func (channel *Channel) GetAutoBan() bool {
 	return *channel.AutoBan == 1
 }
 
+func (channel *Channel) Save() error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := GuardAssetChannelMutation(tx, channel, nil); err != nil {
+			return err
+		}
+		if channel.Id > 0 && channel.Key == "" && tx.Migrator().HasTable(&AssetGroupReplica{}) {
+			if err := checkAssetChannelResources(tx, []int{channel.Id}); err != nil {
+				return err
+			}
+		}
+		return tx.Save(channel).Error
+	})
+}
+
 // ErrChannelOtherInfoBusy reports a channel whose other_info other writers
 // kept changing through every attempt of UpdateChannelOtherInfo.
 var ErrChannelOtherInfoBusy = errors.New("channel other_info kept changing during the update")
@@ -546,6 +560,14 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if tx.Error != nil {
 		return 0, tx.Error
 	}
+	if err := GuardAssetChannelMutation(tx, nil, ids); err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	if err := deleteAssetChannelOptions(tx, ids); err != nil {
+		tx.Rollback()
+		return 0, err
+	}
 	var deletedCount int64
 	for _, chunk := range lo.Chunk(ids, 200) {
 		result := tx.Where("id in (?)", chunk).Delete(&Channel{})
@@ -653,8 +675,12 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	var err error
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := GuardAssetChannelMutation(tx, channel, nil); err != nil {
+			return err
+		}
+		return tx.Model(channel).Omit("key").Updates(channel).Error
+	})
 	if err != nil {
 		return err
 	}
@@ -686,7 +712,15 @@ func (channel *Channel) UpdateBalance(balance float64) {
 
 func (channel *Channel) Delete() error {
 	var err error
-	err = DB.Delete(channel).Error
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := GuardAssetChannelMutation(tx, nil, []int{channel.Id}); err != nil {
+			return err
+		}
+		if err := deleteAssetChannelOptions(tx, []int{channel.Id}); err != nil {
+			return err
+		}
+		return tx.Delete(channel).Error
+	})
 	if err != nil {
 		return err
 	}
@@ -1092,16 +1126,47 @@ func updateChannelUsedQuota(db *gorm.DB, id, quota int) error {
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {
-	result := DB.Where("status = ?", status).Delete(&Channel{})
-	return result.RowsAffected, result.Error
+	return deleteChannelsByStatus([]int64{status})
+}
+
+func deleteChannelsByStatus(statuses []int64) (int64, error) {
+	if len(statuses) == 0 {
+		return 0, nil
+	}
+	var count int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := GuardAssetChannelMutation(tx, nil, nil); err != nil {
+			return err
+		}
+		var channels []Channel
+		if err := lockForUpdate(tx).Select("id").Where("status IN ?", statuses).Find(&channels).Error; err != nil {
+			return err
+		}
+		if len(channels) == 0 {
+			return nil
+		}
+		ids := make([]int, 0, len(channels))
+		for _, channel := range channels {
+			ids = append(ids, channel.Id)
+		}
+		if err := GuardAssetChannelMutation(tx, nil, ids); err != nil {
+			return err
+		}
+		if err := deleteAssetChannelOptions(tx, ids); err != nil {
+			return err
+		}
+		result := tx.Where("id IN ?", ids).Delete(&Channel{})
+		count = result.RowsAffected
+		return result.Error
+	})
+	if err == nil && count > 0 {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return count, err
 }
 
 func DeleteDisabledChannel() (int64, error) {
-	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
-	if result.Error == nil {
-		BumpSyncTopic(SyncTopicChannels)
-	}
-	return result.RowsAffected, result.Error
+	return deleteChannelsByStatus([]int64{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled})
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {

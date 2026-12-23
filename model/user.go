@@ -984,6 +984,9 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 		if err != nil {
 			return err
 		}
+		if err := tx.Where("owner_user_id = ?", user.Id).Delete(&BillingRateRule{}).Error; err != nil {
+			return err
+		}
 		return tx.Delete(user).Error
 	}); err != nil {
 		return 0, err
@@ -1020,6 +1023,9 @@ func (user *User) HardDelete() (int64, error) {
 			}
 		}
 		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
+			return err
+		}
+		if err := tx.Where("owner_user_id = ?", user.Id).Delete(&BillingRateRule{}).Error; err != nil {
 			return err
 		}
 		return tx.Unscoped().Delete(user).Error

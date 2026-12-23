@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"maps"
 	"net/http"
 	"strconv"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -41,24 +43,64 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 func GetPricing(c *gin.Context) {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	currentUserID := 0
+	if userID, exists := c.Get("id"); exists {
+		currentUserID = userID.(int)
+		user, err := model.GetUserCache(currentUserID)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Unable to load billing rates"))
+			return
+		}
+		userGroup = user.Group
+	}
 	usableGroup := service.GetUserUsableGroups(userGroup)
 	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
-	groupRatio := ratio_setting.GetGroupRatioCopy()
-	for group := range groupRatio {
-		if _, ok := usableGroup[group]; !ok {
-			delete(groupRatio, group)
+	groupRatio := make(map[string]float64)
+	maps.Copy(groupRatio, ratio_setting.GetGroupRatioCopy())
+	for groupName := range groupRatio {
+		if _, ok := usableGroup[groupName]; !ok {
+			delete(groupRatio, groupName)
 			continue
 		}
 		if userGroup != "" {
-			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
-				groupRatio[group] = ratio
+			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, groupName); ok {
+				groupRatio[groupName] = ratio
 			}
 		}
+	}
+	modelNames := make([]string, 0, len(pricing))
+	for _, item := range pricing {
+		modelNames = append(modelNames, model.ResolveBillingModelName(item.ModelName))
+	}
+	rates, err := model.LoadBillingRateRules(currentUserID, modelNames)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Unable to load billing rates"))
+		return
+	}
+	// The model pricing cache is shared across users. Project each response into
+	// fresh values instead of attaching private rates to cached model entries.
+	type pricingWithBillingRates struct {
+		model.Pricing
+		BillingModelName string                                `json:"billing_model_name"`
+		EffectiveRates   map[string]*types.BillingRateSnapshot `json:"effective_rates"`
+	}
+	personalPricing := make([]pricingWithBillingRates, 0, len(pricing))
+	for index, item := range pricing {
+		entry := pricingWithBillingRates{Pricing: item, BillingModelName: modelNames[index], EffectiveRates: make(map[string]*types.BillingRateSnapshot, len(groupRatio))}
+		for name, ratio := range groupRatio {
+			groupInfo := types.GroupRatioInfo{GroupRatio: ratio}
+			if special, ok := ratio_setting.GetGroupGroupRatio(userGroup, name); ok {
+				groupInfo.HasSpecialRatio = true
+				groupInfo.GroupSpecialRatio = special
+			}
+			entry.EffectiveRates[name] = rates.Resolve(entry.BillingModelName, groupInfo)
+		}
+		personalPricing = append(personalPricing, entry)
 	}
 
 	c.JSON(200, gin.H{
 		"success":            true,
-		"data":               pricing,
+		"data":               personalPricing,
 		"vendors":            model.GetVendors(),
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 
 import { PasswordInput } from '../password-input'
 
@@ -34,4 +34,26 @@ test('the visibility toggle names the action it will take and unmasks the value'
   expect(
     screen.getByRole('button', { name: 'Hide password' })
   ).toBeInTheDocument()
+})
+
+test('a saved secret delegates visibility to verification without unmasking its value', async () => {
+  const user = userEvent.setup()
+  const onClick = vi.fn()
+  render(
+    <PasswordInput
+      aria-label='Saved secret'
+      defaultValue='masked-value'
+      visibilityAction={{ label: 'Verify to view saved secret', onClick }}
+    />
+  )
+
+  await user.click(
+    screen.getByRole('button', { name: 'Verify to view saved secret' })
+  )
+
+  expect(onClick).toHaveBeenCalledOnce()
+  expect(screen.getByLabelText('Saved secret')).toHaveAttribute(
+    'type',
+    'password'
+  )
 })

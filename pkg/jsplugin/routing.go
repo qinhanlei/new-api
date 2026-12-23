@@ -146,6 +146,17 @@ func (g *RoutingGeneration) PluginsByChannelType(channelType int) []*LoadedPlugi
 	return slices.Clone(g.byChannelType[channelType])
 }
 
+// GetByChannelType returns the first plugin declaring a built-in channel type.
+// Channel types are deterministic in a published generation, and callers that
+// need every provider can use PluginsByChannelType.
+func (g *RoutingGeneration) GetByChannelType(channelType int) (*LoadedPlugin, bool) {
+	plugins := g.PluginsByChannelType(channelType)
+	if len(plugins) == 0 {
+		return nil, false
+	}
+	return plugins[0], true
+}
+
 // GetByModel returns the deterministic effective plugin metadata used for a
 // model-level host concern such as billing. When multiple providers expose the
 // same model name, the first plugin in generation order owns that shared

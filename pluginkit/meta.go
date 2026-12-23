@@ -396,6 +396,12 @@ func (m Meta) PreservesJSONOrder() bool {
 	return slices.Contains(m.RequiredCapabilities, CapabilityJSONOrder)
 }
 
+// SupportsAssetReferences reports whether the plugin accepts host-resolved
+// asset identities and therefore must expose the extraction hook.
+func (m Meta) SupportsAssetReferences() bool {
+	return slices.Contains(m.RequiredCapabilities, CapabilityAssetReferences)
+}
+
 // JSONTextMember names the member of a hook result (a decoded requestBody, a
 // request descriptor's body) that the host also takes as JSON text, for a
 // plugin that preserves JSON order; it is empty for other plugins.
@@ -617,6 +623,15 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 	}
 	if err = normalizeV1Meta(&meta); err != nil {
 		return nil, err
+	}
+	if slices.Contains(meta.RequiredCapabilities, CapabilityAssetReferences) {
+		callable, callableErr := engine.HasCallablePath(context.Background(), "extractAssetReferences")
+		if callableErr != nil {
+			return nil, callableErr
+		}
+		if !callable {
+			return nil, fmt.Errorf("plugin %s asset-references@1 requires export %q", meta.Key, "extractAssetReferences")
+		}
 	}
 	engine.key = meta.Key
 	engine.version = meta.Version

@@ -341,6 +341,13 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 
 	priceData, err := helper.ModelPriceHelper(c, info, 0, request.GetTokenCountMeta())
 	if err != nil {
+		if errors.Is(err, model.ErrBillingRateUnavailable) {
+			return testResult{
+				context:     c,
+				localErr:    err,
+				newAPIError: types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayBillingRatesUnavailable)), types.ErrorCodeModelPriceError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry()),
+			}
+		}
 		return testResult{
 			context:     c,
 			localErr:    err,

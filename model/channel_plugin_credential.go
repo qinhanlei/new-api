@@ -104,23 +104,35 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		lock := sqliteChannelKeyLock(channelID)
 		lock.Lock()
 		defer lock.Unlock()
-		if err := DB.Where("id = ?", channelID).First(&channel).Error; err != nil {
-			return nil, err
-		}
-		stored := channel.Key
-		updates, err := changes()
-		if err != nil {
-			return nil, err
-		}
-		if len(updates) > 0 {
-			result := DB.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("id = ?", channelID).First(&channel).Error; err != nil {
+				return err
+			}
+			stored := channel.Key
+			updates, err := changes()
+			if err != nil {
+				return err
+			}
+			if len(updates) == 0 {
+				return nil
+			}
+			if keyChanged {
+				if err := GuardAssetChannelMutation(tx, &channel, nil); err != nil {
+					return err
+				}
+			}
+			result := tx.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
 			if result.Error != nil {
-				return nil, result.Error
+				return result.Error
 			}
 			if result.RowsAffected != 1 {
-				return nil, ErrChannelKeyChanged
+				return ErrChannelKeyChanged
 			}
 			written = true
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		err := DB.Transaction(func(tx *gorm.DB) error {
@@ -130,6 +142,11 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 			updates, err := changes()
 			if err != nil || len(updates) == 0 {
 				return err
+			}
+			if keyChanged {
+				if err := GuardAssetChannelMutation(tx, &channel, nil); err != nil {
+					return err
+				}
 			}
 			written = true
 			return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
@@ -188,7 +205,7 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		if target == nil {
 			return gorm.ErrRecordNotFound
 		}
-		status := target.Status
+		status, key := target.Status, target.Key
 		if err := update(target, others); err != nil {
 			return err
 		}
@@ -199,6 +216,11 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 			"status":       target.Status,
 			"other_info":   target.OtherInfo,
 			"channel_info": target.ChannelInfo,
+		}
+		if target.Key != key {
+			if err := GuardAssetChannelMutation(tx, target, nil); err != nil {
+				return err
+			}
 		}
 		return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
 	})
@@ -302,6 +324,11 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 		}
 		if len(updates) == 0 {
 			return nil
+		}
+		if keyChanged {
+			if err := GuardAssetChannelMutation(tx, &channel, nil); err != nil {
+				return err
+			}
 		}
 		written = true
 		return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
