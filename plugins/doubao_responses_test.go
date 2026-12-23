@@ -448,7 +448,7 @@ func TestDoubaoImageSubmission(t *testing.T) {
 // resolutions each Seedance model offers, reference video input only on
 // Seedance 2.x, and audio output only on Seedance 1.5 pro.
 func TestDoubaoSeedanceUsageFacts(t *testing.T) {
-	_, plugin := newDoubaoPlugin(t)
+	registry, plugin := newDoubaoPlugin(t)
 	const (
 		pro10  = "doubao-seedance-1-0-pro-250528"
 		pro15  = "doubao-seedance-1-5-pro-251215"
@@ -456,6 +456,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		fast20 = "doubao-seedance-2-0-fast-260128"
 		mini20 = "doubao-seedance-2-0-mini-260615"
 		v25    = "doubao-seedance-2-5-260628"
+		fast25 = "doubao-seedance-2-5-flash-261115"
 	)
 	families := []struct {
 		models      []string
@@ -467,6 +468,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v25}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{fast25}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
 	for _, family := range families {
@@ -491,6 +493,8 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, videoModels, profiled, "every Seedance model selects a capability profile")
+	_, found := registry.Generation().LookupEndpoint(http.MethodPost, "/v1/videos", fast25)
+	assert.True(t, found, fast25)
 
 	// A table price saved when every Seedance model declared video_input: its
 	// last row is the unconditioned fallback.
@@ -525,6 +529,13 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{"mini rejects a 1080p size", mini20, map[string]any{"size": "1920x1080"}, nil, mini20 + " resolution must be one of 480p, 720p"},
 		{"fast rejects 4k", fast20, map[string]any{"metadata": map[string]any{"resolution": "4k"}}, nil, fast20 + " resolution must be one of 480p, 720p"},
 		{"2.5 rejects 4k", v25, map[string]any{"metadata": map[string]any{"resolution": "4K"}}, nil, v25 + " resolution must be one of 480p, 720p, 1080p"},
+		{"2.5 flash defaults to 720p", fast25, map[string]any{}, map[string]any{"tokens": float64(108000), "resolution": "720p", "video_input": "none"}, ""},
+		{"2.5 flash accepts video input", fast25, map[string]any{"metadata": map[string]any{
+			"resolution": "720p",
+			"content":    []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/reference.mp4"}}},
+		}}, map[string]any{"tokens": float64(108000), "resolution": "720p", "video_input": "video"}, ""},
+		{"2.5 flash rejects 1080p", fast25, map[string]any{"metadata": map[string]any{"resolution": "1080p"}}, nil, fast25 + " resolution must be one of 480p, 720p"},
+		{"2.5 flash rejects 4k size", fast25, map[string]any{"size": "3840x2160"}, nil, fast25 + " resolution must be one of 480p, 720p"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := map[string]any{"model": tc.model, "prompt": "a cat", "seconds": float64(5)}
@@ -553,6 +564,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			require.NoError(t, err)
 			var body map[string]any
 			require.NoError(t, common.Unmarshal(encoded, &body))
+			assert.Equal(t, tc.model, body["model"])
 			metadata, _ := tc.request["metadata"].(map[string]any)
 			assert.Equal(t, metadata["generate_audio"], body["generate_audio"])
 			facts, err := adaptor.ExtractUsageFactsValidated(c, info)
@@ -560,9 +572,46 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			assert.Equal(t, tc.want, alibabaObject(t, facts))
 			_, trace, err := billingexpr.RunExprWithRequest(sharedMatrix, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
 			require.NoError(t, err)
-			assert.Equal(t, tc.want["resolution"].(string)+"·none", trace.MatchedTier, "saved table prices keep the no-video tier")
+			assert.Equal(t, tc.want["resolution"].(string)+"·"+tc.want["video_input"].(string), trace.MatchedTier, "saved table prices keep the usage tier")
 		})
 	}
+
+	t.Run("mapped Flash endpoint keeps the declared profile and video input ratio", func(t *testing.T) {
+		request := map[string]any{
+			"model":   fast25,
+			"prompt":  "a cat",
+			"seconds": float64(5),
+			"metadata": map[string]any{
+				"resolution": "720p",
+				"content": []any{map[string]any{
+					"type":      "video_url",
+					"video_url": map[string]any{"url": "https://cdn.example/reference.mp4"},
+				}},
+			},
+		}
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: doubaoBaseURL, UpstreamModelName: "ep-flash-20261115"},
+			OriginModelName: fast25,
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public", Action: "text_to_video"},
+		}
+		adaptor := taskplugin.New(plugin)
+		adaptor.Init(info)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Set("task_request", request)
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		reader, err := adaptor.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.DecodeJson(reader, &body))
+		assert.Equal(t, "ep-flash-20261115", body["model"])
+		facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"tokens": float64(108000), "resolution": "720p", "video_input": "video"}, alibabaObject(t, facts))
+		ratios, err := adaptor.EstimateBillingValidated(c, info)
+		require.NoError(t, err)
+		assert.InDelta(t, 28.0/46.0, ratios["video_input_ratio"], 1e-12)
+	})
 
 	// Ark reads duration -1 as "the model picks the length" (Seedance 1.5 pro
 	// and 2.x; 2.5 also defaults to it). The reservation covers the longest
