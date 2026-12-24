@@ -40,6 +40,7 @@ export function ModelsPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useModels()
   const canPrice = useCanEditModelPricing()
+  const [ratesOpen, setRatesOpen] = useState(false)
   // The order is a site setting, which only the root user can save.
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
@@ -76,6 +77,12 @@ export function ModelsPrimaryButtons() {
           {t('Sync pricing')}
         </Button>
       )}
+      {canPrice && (
+        <Button variant='outline' size='sm' onClick={() => setRatesOpen(true)}>
+          {t('Global model rates')}
+        </Button>
+      )}
+      <BillingRatesDrawer open={ratesOpen} onOpenChange={setRatesOpen} />
       {isRoot && (
         <Button
           onClick={() => setOpen('model-square-order')}

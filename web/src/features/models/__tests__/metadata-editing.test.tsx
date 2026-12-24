@@ -37,6 +37,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { DataTableRowActions } from '../components/data-table-row-actions'
 import { ModelMutateDrawer } from '../components/drawers/model-mutate-drawer'
 import { ModelsDialogs } from '../components/models-dialogs'
+import { ModelsPrimaryButtons } from '../components/models-primary-buttons'
 import { ModelsProvider } from '../components/models-provider'
 import type { Model } from '../types'
 
@@ -76,6 +77,35 @@ function renderModelActions(currentModel: Model = model, role = 100) {
 }
 
 describe('model pricing entry', () => {
+  it('opens global model rates from the model list only for root', async () => {
+    const client = new QueryClient()
+    vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+      data:
+        url === '/api/pricing'
+          ? { success: true, data: [], vendors: [], group_ratio: {} }
+          : { success: true, data: { rules: [], global_rules: [] } },
+    }))
+    useAuthStore.getState().auth.setUser({ id: 2, username: 'admin', role: 10 })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelsProvider>
+          <ModelsPrimaryButtons />
+        </ModelsProvider>
+      </QueryClientProvider>
+    )
+    const name = 'Global model rates'
+    expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    act(() =>
+      useAuthStore
+        .getState()
+        .auth.setUser({ id: 1, username: 'root', role: 100 })
+    )
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name }))
+    expect(await screen.findByRole('dialog', { name })).toBeVisible()
+    client.clear()
+  })
+
   it('saves pricing and opens connections for a channel model without creating metadata', async () => {
     const channelModel = { ...model, id: 0, model_name: 'channel-only' }
     let storedPrice = 1.5
