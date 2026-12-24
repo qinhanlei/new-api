@@ -191,14 +191,20 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 
 func TestAssetReferencesFollowTaskSubmissionDurability(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		started  bool
-		success  bool
-		wantUses int64
+		name           string
+		started        bool
+		success        bool
+		settleFailure  bool
+		confirmFailure bool
+		immediate      bool
+		wantUses       int64
 	}{
 		{name: "rejected before transport", wantUses: 0},
 		{name: "upstream result unknown", started: true, wantUses: 1},
 		{name: "persisted task", started: true, success: true, wantUses: 1},
+		{name: "settlement failure after insert", started: true, success: true, settleFailure: true, wantUses: 1},
+		{name: "recover active task", started: true, success: true, confirmFailure: true, wantUses: 1},
+		{name: "recover before immediate release", started: true, success: true, confirmFailure: true, immediate: true, wantUses: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			database, dialect := openTaskDialectDatabase(t, &model.Task{}, &model.Asset{}, &model.AssetUse{}, &model.User{}, &model.Channel{})
@@ -214,9 +220,22 @@ func TestAssetReferencesFollowTaskSubmissionDurability(t *testing.T) {
 			})
 			asset := model.Asset{PublicID: "asset-na-durable", UserID: 1, Status: model.AssetActive}
 			require.NoError(t, database.Create(&asset).Error)
-			require.NoError(t, database.Create(&model.AssetUse{AssetID: asset.ID, TaskID: "task_public", ChannelID: 1, CreatedAt: time.Now().Unix()}).Error)
+			submitted := time.Now().Add(-10 * time.Minute).Unix()
+			require.NoError(t, database.Create(&model.AssetUse{AssetID: asset.ID, TaskID: "task_public", ChannelID: 1, CreatedAt: submitted}).Error)
+			if tc.confirmFailure {
+				failed := false
+				require.NoError(t, database.Callback().Update().Before("gorm:update").Register("test:asset_unavailable", func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Model.(*model.Asset); ok && !failed {
+						failed = true
+						tx.AddError(errors.New("temporary asset write failure"))
+					}
+				}))
+			}
 			events := []string{}
 			billing := &taskSubmissionTestBilling{events: &events}
+			if tc.settleFailure {
+				billing.settleErr = errors.New("settlement failed")
+			}
 			c := taskSubmissionTestContext()
 			c.Set(pluginruntime.ContextKeyAssetReferences, []string{asset.PublicID})
 			info := taskSubmissionRelayInfo(billing)
@@ -225,9 +244,16 @@ func TestAssetReferencesFollowTaskSubmissionDurability(t *testing.T) {
 				if !tc.success {
 					return nil, service.TaskErrorWrapperLocal(errors.New("material submission rejected"), "AssetNotReady", http.StatusConflict)
 				}
-				return &relay.TaskSubmitResult{UpstreamTaskID: "upstream-task", Platform: constant.TaskPlatform("doubao")}, nil
+				result := &relay.TaskSubmitResult{UpstreamTaskID: "upstream-task", Platform: constant.TaskPlatform("doubao")}
+				if tc.immediate {
+					result.Immediate = &relaycommon.TaskInfo{Status: "SUCCESS"}
+				}
+				return result, nil
 			})
-			if tc.success {
+			if tc.settleFailure {
+				require.NotNil(t, taskErr)
+				assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			} else if tc.success {
 				require.Nil(t, taskErr)
 				require.NotNil(t, outcome)
 			} else {
@@ -238,13 +264,28 @@ func TestAssetReferencesFollowTaskSubmissionDurability(t *testing.T) {
 			var count int64
 			require.NoError(t, database.Model(&model.AssetUse{}).Count(&count).Error)
 			assert.Equal(t, tc.wantUses, count)
-			if tc.success {
-				var use model.AssetUse
-				require.NoError(t, database.First(&use).Error)
-				assert.True(t, use.Committed)
-				require.NoError(t, database.First(&asset, asset.ID).Error)
-				assert.Positive(t, asset.LastInferenceAt)
+			if !tc.success {
+				return
 			}
+			assert.Equal(t, []string{"reserve", "settle"}, events)
+			assert.Zero(t, billing.refunds)
+			var use model.AssetUse
+			require.NoError(t, database.First(&use).Error)
+			assert.Equal(t, !tc.confirmFailure, use.Committed)
+			if tc.confirmFailure {
+				require.NoError(t, database.First(&asset, asset.ID).Error)
+				assert.Zero(t, asset.LastInferenceAt)
+				require.NoError(t, model.ExpiredAssetUses(t.Context(), time.Now().Add(-73*time.Hour).Unix()))
+				if tc.immediate {
+					require.NoError(t, database.Model(&model.AssetUse{}).Count(&count).Error)
+					assert.Zero(t, count)
+				} else {
+					require.NoError(t, database.First(&use).Error)
+					assert.True(t, use.Committed)
+				}
+			}
+			require.NoError(t, database.First(&asset, asset.ID).Error)
+			assert.Equal(t, submitted, asset.LastInferenceAt)
 		})
 	}
 }
