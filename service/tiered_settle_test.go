@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1375,6 +1377,76 @@ func TestRealtimeFreeRateNeedsNoFunding(t *testing.T) {
 	charged, err := PreWssConsumeQuota(ctx, info, usage)
 	require.NoError(t, err)
 	assert.Zero(t, charged)
+}
+
+// Drop the reply after Redis has already applied a reservation.
+type loseRealtimeReply struct {
+	skip, remaining int
+}
+
+func (h *loseRealtimeReply) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (h *loseRealtimeReply) AfterProcess(_ context.Context, cmd redis.Cmder) error {
+	if cmd.Name() != "eval" || cmd.Err() != nil || h.remaining == 0 {
+		return nil
+	}
+	if h.skip > 0 {
+		h.skip--
+		return nil
+	}
+	h.remaining--
+	return errors.New("lost Redis reply")
+}
+
+func (*loseRealtimeReply) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (*loseRealtimeReply) AfterProcessPipeline(context.Context, []redis.Cmder) error {
+	return nil
+}
+
+func TestRealtimeLostRedisReplySettlesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		skip, replies int
+	}{
+		{"wallet", 0, 1},
+		{"token", 1, 1},
+		{"token and retry", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTokenSettlementDB(t)
+			const id, key = 721, "realtime-lost-reply"
+			seedUser(t, id, 100)
+			seedToken(t, id, id, key, 100)
+			_, client, _, _ := useIndependentAuthSessionRedis(t)
+			_, err := model.GetUserCache(id)
+			require.NoError(t, err)
+			_, err = model.GetTokenByKey(key, false)
+			require.NoError(t, err)
+			hook := &loseRealtimeReply{skip: tc.skip, remaining: tc.replies}
+			client.AddHook(hook)
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: key, RelayFormat: relaytypes.RelayFormatOpenAIRealtime,
+				PriceData: types.PriceData{BillingRate: &types.BillingRateSnapshot{Rate: 1}},
+			}
+			info.Billing = &BillingSession{relayInfo: info, funding: &WalletFunding{userId: id}}
+			assert.NoError(t, info.Billing.ReserveBeforeSubmit(30))
+			require.Zero(t, hook.remaining)
+			require.NoError(t, info.Billing.Settle(30))
+			user, err := model.GetUserCache(id)
+			require.NoError(t, err)
+			token, err := model.GetTokenByKey(key, false)
+			require.NoError(t, err)
+			assert.Equal(t, 70, user.Quota)
+			assert.Equal(t, 70, token.RemainQuota)
+			assert.Equal(t, 70, getUserQuota(t, id))
+			assert.Equal(t, 70, getTokenRemainQuota(t, id))
+		})
+	}
 }
 
 func TestRealtimeReservationUsesCurrentTokenLimit(t *testing.T) {
