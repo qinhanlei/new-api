@@ -91,17 +91,22 @@ func LoadAssetStorageConfig(ctx context.Context) (system_setting.AssetStorageCon
 // A no-op write acquires SQLite's writer lock before the subsequent reads. On
 // MySQL/PostgreSQL the same row serializes storage changes with upload/replica
 // registration; the transaction never contains S3 or upstream network I/O.
+func lockAssetStorageRow(tx *gorm.DB) error {
+	option := Option{Key: system_setting.AssetStorageOption}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&option).Error; err != nil {
+		return err
+	}
+	return tx.Model(&option).UpdateColumn("value", gorm.Expr("value")).Error
+}
+
 func lockAssetStorage(tx *gorm.DB) (system_setting.AssetStorageConfig, error) {
 	tx = tx.Session(&gorm.Session{Logger: logger.Discard})
 	var config system_setting.AssetStorageConfig
-	option := Option{Key: system_setting.AssetStorageOption}
-	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&option).Error; err != nil {
+	if err := lockAssetStorageRow(tx); err != nil {
 		return config, err
 	}
-	key := clause.Eq{Column: clause.Column{Name: "key"}, Value: option.Key}
-	if err := tx.Model(&Option{}).Where(key).UpdateColumn("value", gorm.Expr("value")).Error; err != nil {
-		return config, err
-	}
+	var option Option
+	key := clause.Eq{Column: clause.Column{Name: "key"}, Value: system_setting.AssetStorageOption}
 	if err := lockForUpdate(tx).Where(key).First(&option).Error; err != nil {
 		return config, err
 	}
@@ -300,15 +305,21 @@ func checkAssetChannelResources(tx *gorm.DB, ids []int) error {
 	return nil
 }
 
+// lockChannelAssets must precede channel row locks, matching asset
+// configuration and replica registration. Pre-asset databases have no
+// resources to guard, and request handlers must not create their tables.
+func lockChannelAssets(tx *gorm.DB) (bool, error) {
+	if !tx.Migrator().HasTable(&AssetGroupReplica{}) {
+		return false, nil
+	}
+	// Channel changes only need serialization, never the storage config or its secrets.
+	return true, lockAssetStorageRow(tx)
+}
+
 // GuardAssetChannelMutation is used inside the transaction which updates or
 // deletes a channel. Callers preserve normal status, price and model changes.
 func GuardAssetChannelMutation(tx *gorm.DB, next *Channel, deletingIDs []int) error {
-	// Channel-only fixtures and upgrades predating assets have no resources to
-	// protect. No schema creation is performed from a request path.
-	if !tx.Migrator().HasTable(&AssetGroupReplica{}) {
-		return nil
-	}
-	if _, err := lockAssetStorage(tx); err != nil {
+	if enabled, err := lockChannelAssets(tx); err != nil || !enabled {
 		return err
 	}
 	if len(deletingIDs) > 0 {
