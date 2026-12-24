@@ -276,3 +276,101 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	}
 	return true, nil
 }
+
+// ReserveRealtimeQuota checks the available balance and reserves both sides
+// of a live response together. A lost COMMIT acknowledgement must not turn
+// into a second debit on disconnect. Redis batch writers keep their queues.
+func ReserveRealtimeQuota(walletID, subscriptionID, delta int, token *SettlementToken, unlimited bool) error {
+	if delta <= 0 || delta > common.MaxQuota || (walletID > 0) == (subscriptionID > 0) || token != nil && token.ID <= 0 {
+		return errors.New("invalid realtime reservation")
+	}
+	// Hydrate before taking any SQL locks. Cache misses inside a transaction
+	// could otherwise need a second connection or load a pre-commit balance.
+	if common.RedisEnabled {
+		if walletID > 0 {
+			if _, err := GetUserCache(walletID); err != nil {
+				return err
+			}
+		}
+		if token != nil {
+			if _, err := GetTokenByKey(token.Key, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	var err error
+	batch := common.BatchUpdateEnabled && common.RedisEnabled
+	if batch && walletID > 0 {
+		if err := reserveRealtimeCounters(walletID, delta, token, unlimited); err != nil {
+			return err
+		}
+		addNewRecord(BatchUpdateTypeUserQuota, walletID, -delta)
+	} else {
+		err = settlementTransaction(func(tx *gorm.DB) error {
+			if subscriptionID > 0 {
+				if err := postConsumeUserSubscriptionDeltaTx(tx, subscriptionID, int64(delta)); err != nil {
+					return err
+				}
+			} else if err := applyUserQuotaDelta(tx.Where("quota >= ?", delta), walletID, -delta); err != nil {
+				return err
+			}
+			if token != nil && !batch {
+				tokenDB := tx
+				if !unlimited {
+					tokenDB = tx.Where("remain_quota >= ?", delta)
+				}
+				if err := applyTokenQuotaDelta(tokenDB, token.ID, -delta); err != nil {
+					return err
+				}
+			}
+			if common.RedisEnabled {
+				return reserveRealtimeCounters(walletID, delta, token, unlimited)
+			}
+			return nil
+		})
+	}
+	// A lost subscription COMMIT reply does not undo the confirmed Redis
+	// token debit. Persist that debit once, without retrying the subscription.
+	if batch && token != nil && (err == nil || errors.Is(err, ErrSettlementCommitUnknown)) {
+		addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -delta)
+	}
+	return err
+}
+
+// Other writers may have unflushed debits. A miss after hydration must
+// stop the stream rather than bypassing the live balance with a SQL debit.
+func reserveRealtimeCounters(walletID, delta int, token *SettlementToken, unlimited bool) error {
+	var generation string
+	if walletID > 0 {
+		result, gen, err := cacheTryReserveUserQuota(walletID, int64(delta))
+		if err != nil {
+			return err
+		}
+		if result != cacheQuotaOK {
+			return errors.New("insufficient realtime wallet quota")
+		}
+		generation = gen
+	}
+	if token == nil {
+		return nil
+	}
+	var err error
+	var result cacheQuotaResult
+	if unlimited {
+		result, err = cacheApplyTokenQuotaDelta(token.ID, token.Key, -int64(delta))
+	} else {
+		result, err = cacheTryReserveTokenQuota(token.ID, token.Key, int64(delta))
+	}
+	if err == nil && result != cacheQuotaOK {
+		err = errors.New("insufficient realtime token quota")
+	}
+	if err != nil && generation != "" {
+		// Compensate this reservation only while its generation is live.
+		if rollback := common.RDB.Eval(context.Background(), matchQuotaGeneration+userQuotaDeltaScript,
+			[]string{getUserCacheKey(walletID)}, delta, walletID, userCacheSchemaVersion, generation).Err(); rollback != nil {
+			common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, rollback))
+		}
+	}
+	return err
+}

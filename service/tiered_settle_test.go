@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -1365,21 +1366,134 @@ func TestTaskBillingRateSurvivesPersistenceAndLaterPriceChanges(t *testing.T) {
 	}
 }
 
+func TestRealtimeFreeRateNeedsNoFunding(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{PriceData: types.PriceData{
+		ModelRatio: 1, FreeModel: true, BillingRate: &types.BillingRateSnapshot{Source: "user", Rate: 0},
+	}}
+	usage := &dto.RealtimeUsage{InputTokens: 50, TotalTokens: 50, InputTokenDetails: dto.InputTokenDetails{TextTokens: 50}}
+	charged, err := PreWssConsumeQuota(ctx, info, usage)
+	require.NoError(t, err)
+	assert.Zero(t, charged)
+}
+
+func TestRealtimeReservationWithColdOrUnavailableRedis(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "direct"
+		if batch {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupTokenSettlementDB(t)
+			const id, key = 719, "realtime-cold"
+			seedUser(t, id, 100)
+			seedToken(t, id, id, key, 100)
+			_, client, _, _ := useIndependentAuthSessionRedis(t)
+			previousBatch := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = batch
+			t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
+			token := &model.SettlementToken{ID: id, Key: key}
+			require.NoError(t, model.ReserveRealtimeQuota(id, 0, 30, token, false))
+			if batch {
+				t.Cleanup(func() { assert.NoError(t, model.SettleWalletQuota(id, -30, token)) })
+			}
+			user, err := model.GetUserCache(id)
+			require.NoError(t, err)
+			assert.Equal(t, 70, user.Quota)
+			tok, err := model.GetTokenByKey(key, false)
+			require.NoError(t, err)
+			assert.Equal(t, 70, tok.RemainQuota)
+
+			require.NoError(t, client.Close())
+			require.Error(t, model.ReserveRealtimeQuota(id, 0, 10, token, false))
+			want := 70
+			if batch {
+				want = 100
+			}
+			assert.Equal(t, want, getUserQuota(t, id))
+			assert.Equal(t, want, getTokenRemainQuota(t, id))
+		})
+	}
+}
+
+func TestRealtimeReservationHonorsQueuedBalances(t *testing.T) {
+	for _, limitToken := range []bool{false, true} {
+		name := "wallet"
+		if limitToken {
+			name = "token"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupTokenSettlementDB(t)
+			const id, key = 717, "realtime-queued"
+			seedUser(t, id, 100)
+			seedToken(t, id, id, key, 100)
+			useIndependentAuthSessionRedis(t)
+			_, err := model.GetUserCache(id)
+			require.NoError(t, err)
+			_, err = model.GetTokenByKey(key, false)
+			require.NoError(t, err)
+			queuedWallet := id
+			var queuedToken *model.SettlementToken
+			if limitToken {
+				queuedWallet = 718
+				require.NoError(t, model.DB.Create(&model.User{Id: queuedWallet, Username: "other-realtime", Quota: 100, AffCode: "q718"}).Error)
+				queuedToken = &model.SettlementToken{ID: id, Key: key}
+			}
+			common.BatchUpdateEnabled = true
+			t.Cleanup(func() {
+				common.BatchUpdateEnabled = true
+				defer func() { common.BatchUpdateEnabled = false }()
+				assert.NoError(t, model.SettleWalletQuota(queuedWallet, -80, queuedToken))
+			})
+			require.NoError(t, model.SettleWalletQuota(queuedWallet, 80, queuedToken))
+			common.BatchUpdateEnabled = false
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: key, RelayFormat: relaytypes.RelayFormatOpenAIRealtime,
+				PriceData: types.PriceData{ModelRatio: 1, BillingRate: &types.BillingRateSnapshot{Source: "group", Rate: 1}},
+			}
+			info.Billing = &BillingSession{relayInfo: info, funding: &WalletFunding{userId: id}}
+			require.Error(t, info.Billing.ReserveBeforeSubmit(50))
+			assert.Zero(t, info.FinalPreConsumedQuota)
+			assert.Equal(t, 100, getUserQuota(t, id))
+			assert.Equal(t, 100, getTokenRemainQuota(t, id))
+			require.NoError(t, info.Billing.ReserveBeforeSubmit(20))
+			assert.Equal(t, 80, getUserQuota(t, id))
+			assert.Equal(t, 80, getTokenRemainQuota(t, id))
+			user, err := model.GetUserCache(id)
+			require.NoError(t, err)
+			tok, err := model.GetTokenByKey(key, false)
+			require.NoError(t, err)
+			if limitToken {
+				assert.Equal(t, 80, user.Quota)
+				assert.Zero(t, tok.RemainQuota)
+			} else {
+				assert.Zero(t, user.Quota)
+				assert.Equal(t, 80, tok.RemainQuota)
+			}
+		})
+	}
+}
+
 func TestRealtimeBillingRateReservesCumulativeUsageAndSettlesOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		subscription bool
 		tiered       bool
 		insufficient bool
+		unknown      bool
+		batch        bool
 	}{
 		{name: "wallet"},
 		{name: "subscription", subscription: true},
 		{name: "wallet expression", tiered: true},
 		{name: "subscription expression", subscription: true, tiered: true},
 		{name: "wallet balance exhausted", insufficient: true},
+		{name: "wallet lost acknowledgement", unknown: true},
+		{name: "subscription lost acknowledgement", subscription: true, unknown: true},
+		{name: "batch subscription lost acknowledgement", subscription: true, unknown: true, batch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			truncate(t)
+			setupTokenSettlementDB(t)
 			const userID, tokenID, channelID = 705, 705, 705
 			initialBalance := 10000
 			if tc.insufficient {
@@ -1394,7 +1508,8 @@ func TestRealtimeBillingRateReservesCumulativeUsageAndSettlesOnce(t *testing.T) 
 			seedChannel(t, channelID)
 			rate := &types.BillingRateSnapshot{Rate: 0.6, Source: "user", Version: 4, ModelName: "rate-realtime-test"}
 			info := &relaycommon.RelayInfo{
-				UserId: userID, TokenId: tokenID, TokenKey: "realtime-rate-token",
+				RelayFormat: relaytypes.RelayFormatOpenAIRealtime,
+				UserId:      userID, TokenId: tokenID, TokenKey: "realtime-rate-token",
 				ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channelID},
 				OriginModelName: "rate-realtime-test", StartTime: time.Now(), IsStream: true,
 				UserQuota: initialBalance, FinalPreConsumedQuota: 30,
@@ -1416,7 +1531,7 @@ func TestRealtimeBillingRateReservesCumulativeUsageAndSettlesOnce(t *testing.T) 
 			}
 			info.Billing = &BillingSession{relayInfo: info, funding: funding, preConsumedQuota: 30, tokenConsumed: 30}
 			if tc.tiered {
-				const expr = `tier("base", p * 2)`
+				const expr = `tier("base", p * 2 + ai * 4 + cr + ao * 2)`
 				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
 					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
 					QuotaPerUnit: testQuotaPerUnit, GroupRatio: 0.9, BillingRate: rate,
@@ -1426,10 +1541,55 @@ func TestRealtimeBillingRateReservesCumulativeUsageAndSettlesOnce(t *testing.T) 
 			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
 			usage := &dto.RealtimeUsage{InputTokens: 100, TotalTokens: 100}
 			usage.InputTokenDetails.TextTokens = 100
+			if tc.tiered {
+				// 50 text, 10 audio, 40 cached input and 10 audio output.
+				// The expression gives 100+40+40+20, before scaling and the rate.
+				usage.InputTokenDetails = dto.InputTokenDetails{TextTokens: 90, AudioTokens: 10, CachedTokens: 40}
+				usage.TotalTokens = 110
+				usage.OutputTokens = 10
+				usage.OutputTokenDetails.AudioTokens = 10
+			}
+			if tc.unknown {
+				if tc.batch {
+					useIndependentAuthSessionRedis(t)
+					previousBatch := common.BatchUpdateEnabled
+					common.BatchUpdateEnabled = true
+					t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
+				}
+				t.Run("disconnect", func(t *testing.T) {
+					hookSettlementCommit(t, nil, loseSettlementAcknowledgement)
+					_, err := PreWssConsumeQuota(ctx, info, usage)
+					require.ErrorIs(t, err, model.ErrSettlementCommitUnknown)
+				})
+				require.True(t, info.RealtimeCommitUnknown)
+				require.ErrorIs(t, info.Billing.ReserveBeforeSubmit(60), model.ErrSettlementCommitUnknown)
+				PostWssConsumeQuota(ctx, info, info.OriginModelName, usage, nil)
+				assert.False(t, info.Billing.NeedsRefund())
+				if tc.batch {
+					token, err := model.GetTokenByKey(info.TokenKey, false)
+					require.NoError(t, err)
+					assert.Equal(t, 9940, token.RemainQuota)
+					stop := model.InitBatchUpdater()
+					require.NoError(t, stop(t.Context()))
+				}
+				if tc.subscription {
+					var sub model.UserSubscription
+					require.NoError(t, model.DB.First(&sub, 705).Error)
+					assert.EqualValues(t, 60, sub.AmountUsed)
+					assert.Zero(t, getUserQuota(t, userID))
+				} else {
+					assert.Equal(t, initialBalance-60, getUserQuota(t, userID))
+				}
+				assert.Equal(t, 9940, getTokenRemainQuota(t, tokenID))
+				assert.Contains(t, getLastLog(t).Other, `"commit_unknown":true`)
+				return
+			}
 			_, err := PreWssConsumeQuota(ctx, info, usage)
 			require.NoError(t, err)
 			assert.Equal(t, 60, info.FinalPreConsumedQuota)
-			usage.InputTokens, usage.TotalTokens, usage.InputTokenDetails.TextTokens = 300, 300, 300
+			usage.InputTokens += 200
+			usage.TotalTokens += 200
+			usage.InputTokenDetails.TextTokens += 200
 			_, err = PreWssConsumeQuota(ctx, info, usage)
 			if tc.insufficient {
 				require.Error(t, err)

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -237,11 +238,12 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 // The client can disconnect while response.done is charging on the upstream
 // reader. Finish must observe the outcome before it decides whether to retry.
 type realtimeUsageTracker struct {
-	mu      sync.Mutex
-	closed  bool
-	local   dto.RealtimeUsage
-	total   dto.RealtimeUsage
-	pending *dto.RealtimeUsage
+	mu            sync.Mutex
+	closed        bool
+	local         dto.RealtimeUsage
+	total         dto.RealtimeUsage
+	pending       *dto.RealtimeUsage
+	reportedQuota int
 }
 
 func (u *realtimeUsageTracker) record(text, audio int, input bool) {
@@ -273,11 +275,7 @@ func (u *realtimeUsageTracker) chargeResponse(c *gin.Context, info *relaycommon.
 		reported = &local
 	}
 	u.local = dto.RealtimeUsage{}
-	quota, err := preConsumeUsage(c, info, reported, &u.total)
-	if err != nil && !info.RealtimeCommitUnknown {
-		u.pending = reported
-	}
-	return quota, err
+	return u.consume(c, info, reported)
 }
 
 func (u *realtimeUsageTracker) finish(c *gin.Context, info *relaycommon.RelayInfo) *dto.RealtimeUsage {
@@ -295,24 +293,48 @@ func (u *realtimeUsageTracker) finish(c *gin.Context, info *relaycommon.RelayInf
 		_, _ = service.PreWssConsumeQuota(c, info, u.pending)
 	}
 	if u.local.TotalTokens != 0 && !info.RealtimeCommitUnknown {
-		_, _ = preConsumeUsage(c, info, &u.local, &u.total)
+		_, _ = u.consume(c, info, &u.local)
 	}
 	return &u.total
 }
 
-func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.RealtimeUsage, totalUsage *dto.RealtimeUsage) (int, error) {
-	if usage == nil || totalUsage == nil {
-		return 0, fmt.Errorf("invalid usage pointer")
+// consume holds the tracker lock. A failed reservation must still leave the
+// delivered usage in the session total for settlement on disconnect.
+func (u *realtimeUsageTracker) consume(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
+	total := u.total
+	for _, counter := range [...]struct {
+		dst *int
+		add int
+	}{
+		{&total.TotalTokens, usage.TotalTokens},
+		{&total.InputTokens, usage.InputTokens},
+		{&total.OutputTokens, usage.OutputTokens},
+		{&total.InputTokenDetails.CachedTokens, usage.InputTokenDetails.CachedTokens},
+		{&total.InputTokenDetails.TextTokens, usage.InputTokenDetails.TextTokens},
+		{&total.InputTokenDetails.AudioTokens, usage.InputTokenDetails.AudioTokens},
+		{&total.OutputTokenDetails.TextTokens, usage.OutputTokenDetails.TextTokens},
+		{&total.OutputTokenDetails.AudioTokens, usage.OutputTokenDetails.AudioTokens},
+	} {
+		if counter.add < 0 || counter.add > math.MaxInt-*counter.dst {
+			return 0, fmt.Errorf("invalid realtime token count")
+		}
+		*counter.dst += counter.add
 	}
-
-	totalUsage.TotalTokens += usage.TotalTokens
-	totalUsage.InputTokens += usage.InputTokens
-	totalUsage.OutputTokens += usage.OutputTokens
-	totalUsage.InputTokenDetails.CachedTokens += usage.InputTokenDetails.CachedTokens
-	totalUsage.InputTokenDetails.TextTokens += usage.InputTokenDetails.TextTokens
-	totalUsage.InputTokenDetails.AudioTokens += usage.InputTokenDetails.AudioTokens
-	totalUsage.OutputTokenDetails.TextTokens += usage.OutputTokenDetails.TextTokens
-	totalUsage.OutputTokenDetails.AudioTokens += usage.OutputTokenDetails.AudioTokens
-	// clear usage
-	return service.PreWssConsumeQuota(ctx, info, usage)
+	u.total = total
+	if info.PriceData.BillingRate == nil {
+		quota, err := service.PreWssConsumeQuota(ctx, info, usage)
+		if err != nil && !info.RealtimeCommitUnknown {
+			u.pending = usage
+		}
+		return quota, err
+	}
+	target, err := service.PreWssConsumeQuota(ctx, info, &u.total)
+	if err != nil {
+		return 0, err
+	}
+	// Reports are per response. A lower tier can reduce the final price,
+	// but reserved funds are only released during settlement.
+	delta := max(0, target-u.reportedQuota)
+	u.reportedQuota += delta
+	return delta, nil
 }
