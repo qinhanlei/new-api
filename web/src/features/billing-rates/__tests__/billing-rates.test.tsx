@@ -181,9 +181,10 @@ it('keeps a rejected rate draft and saves an explicit free rate after confirmati
     }
     return { data, status: 200, statusText: 'OK', headers: {}, config }
   }
+  const onDirtyChange = vi.fn()
   render(
     <QueryClientProvider client={client}>
-      <BillingRatesEditor modelName='model-a' />
+      <BillingRatesEditor modelName='model-a' onDirtyChange={onDirtyChange} />
     </QueryClientProvider>
   )
   const user = userEvent.setup()
@@ -200,6 +201,7 @@ it('keeps a rejected rate draft and saves an explicit free rate after confirmati
     await within(screen.getByRole('alertdialog')).findByRole('alert')
   ).toHaveTextContent('Billing rates changed; reload before saving')
   expect(input).toHaveValue('0')
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true)
   reject = false
   await user.click(
     within(screen.getByRole('alertdialog')).getByRole('button', {
@@ -213,6 +215,7 @@ it('keeps a rejected rate draft and saves an explicit free rate after confirmati
     changes: [{ model_name: 'model-a', rate: '0', expected_version: 2 }],
   })
   expect(screen.getByRole('button', { name: 'Save rates' })).toBeDisabled()
+  expect(onDirtyChange).toHaveBeenLastCalledWith(false)
 })
 
 it('does not expose rate controls or request private rules for a non-root user', () => {
