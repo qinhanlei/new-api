@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hosttypes "github.com/QuantumNous/new-api/types"
@@ -147,6 +148,54 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	filtered := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
 	observeStreamChoices(filtered, `{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`, map[string]struct{}{}, &names)
 	assert.True(t, filtered.PerformanceBusinessRejection)
+}
+
+func TestRealtimeImageCachePricing(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	const expr = `tier("base", p*5 + cr*1.25 + img*8 + img_cr*2 + img_o*3)`
+	rate := &hosttypes.BillingRateSnapshot{Rate: 1, Source: "user"}
+	billing := &realtimeRateReservation{}
+	info := &relaycommon.RelayInfo{
+		Billing: billing, PriceData: hosttypes.PriceData{BillingRate: rate},
+		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+			BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+			QuotaPerUnit: 1_000_000, GroupRatio: 1, BillingRate: rate,
+		},
+	}
+	var tracker realtimeUsageTracker
+	usage := &dto.RealtimeUsage{InputTokens: 100, TotalTokens: 100, InputTokenDetails: dto.InputTokenDetails{
+		ImageTokens: 40, CachedTokens: 25, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: new(25), TextTokens: new(0)},
+	}}
+	quota, err := tracker.chargeResponse(ctx, info, usage)
+	require.NoError(t, err)
+	assert.Equal(t, 470, quota) // 60 text, 15 uncached images, 25 cached images.
+	_, err = tracker.chargeResponse(ctx, info, usage)
+	require.NoError(t, err)
+	// A later segment without a breakdown must not reclassify earlier images.
+	_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{
+		InputTokens: 12, OutputTokens: 5, TotalTokens: 17,
+		InputTokenDetails:  dto.InputTokenDetails{CachedTokens: 4, ImageTokens: 2},
+		OutputTokenDetails: dto.OutputTokenDetails{ImageTokens: 5},
+	})
+	require.NoError(t, err)
+	// An impossible cached count would look valid once merged with earlier usage.
+	_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{
+		InputTokens: 12, TotalTokens: 12,
+		InputTokenDetails: dto.InputTokenDetails{CachedTokens: 4, ImageTokens: 2, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: new(3)}},
+	})
+	require.NoError(t, err)
+	// Without a cache split, this segment alone uses the generic overlap fallback.
+	_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{
+		InputTokens: 100, TotalTokens: 100,
+		InputTokenDetails: dto.InputTokenDetails{CachedTokens: 100, ImageTokens: 100},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{470, 940, 1006, 1057, 1982}, billing.targets)
+	total := tracker.finish(ctx, info)
+	require.NotNil(t, total.InputTokenDetails.CachedTokensDetails)
+	assert.Equal(t, &dto.CachedTokenDetails{ImageTokens: new(50), TextTokens: new(0)}, total.InputTokenDetails.CachedTokensDetails)
+	assert.Equal(t, 5, total.OutputTokenDetails.ImageTokens)
+	assert.Equal(t, 25, *usage.InputTokenDetails.CachedTokensDetails.ImageTokens)
 }
 
 func TestRealtimeResponseCostsAndFinalUsage(t *testing.T) {

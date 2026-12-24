@@ -85,16 +85,49 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 	return common.QuotaFromDecimalChecked(quota)
 }
 
+func realtimeTokenParams(snap *billingexpr.BillingSnapshot, usage *dto.RealtimeUsage) billingexpr.TokenParams {
+	return BuildTieredTokenParams(&dto.Usage{
+		PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens,
+		PromptTokensDetails: usage.InputTokenDetails, CompletionTokenDetails: usage.OutputTokenDetails,
+	}, false, billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash))
+}
+
+// AccumulateRealtimeBilling normalizes each response separately. A missing
+// cache split in one response must not invalidate another's known image hits.
+// Only the cumulative counters are priced, so tiers and rounding apply once.
+func AccumulateRealtimeBilling(info *relaycommon.RelayInfo, usage *dto.RealtimeUsage) {
+	if info.TieredBillingSnapshot == nil || info.PriceData.BillingRate == nil {
+		return
+	}
+	part := realtimeTokenParams(info.TieredBillingSnapshot, usage)
+	if info.RealtimeBillingTokens == nil {
+		info.RealtimeBillingTokens = &part
+		return
+	}
+	total := info.RealtimeBillingTokens
+	total.P += part.P
+	total.C += part.C
+	total.Len += part.Len
+	total.CR += part.CR
+	total.CC += part.CC
+	total.CC1h += part.CC1h
+	total.CC12h += part.CC12h
+	total.Img += part.Img
+	total.ImgCR += part.ImgCR
+	total.ImgO += part.ImgO
+	total.AI += part.AI
+	total.AO += part.AO
+}
+
 // realtimeQuota uses the same frozen pricing for interim reservations and
 // final settlement, including expressions whose tier changes during a session.
 func realtimeQuota(info *relaycommon.RelayInfo, modelName string, usage *dto.RealtimeUsage) (int, *billingexpr.TieredResult) {
 	if snap := info.TieredBillingSnapshot; snap != nil {
 		params := billingexpr.TokenParams{P: float64(usage.InputTokens), C: float64(usage.OutputTokens), Len: float64(usage.InputTokens)}
-		if info.PriceData.BillingRate != nil {
-			params = BuildTieredTokenParams(&dto.Usage{
-				PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens,
-				PromptTokensDetails: usage.InputTokenDetails, CompletionTokenDetails: usage.OutputTokenDetails,
-			}, false, billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash))
+		if info.RealtimeBillingTokens != nil {
+			params = *info.RealtimeBillingTokens
+		} else if info.PriceData.BillingRate != nil {
+			params = realtimeTokenParams(snap, usage)
 		}
 		if ok, quota, result := TryTieredSettle(info, params); ok {
 			return quota, result

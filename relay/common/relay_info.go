@@ -165,6 +165,8 @@ type RelayInfo struct {
 	RealtimeCommitUnknown bool
 	// Confirmed response charges count towards the final cumulative bill.
 	RealtimeChargedQuota int
+	// Separately normalized response counters for the cumulative tier expression.
+	RealtimeBillingTokens *billingexpr.TokenParams
 	// BillingSource indicates whether this request is billed from wallet quota or subscription.
 	// "" or "wallet" => wallet; "subscription" => subscription
 	BillingSource string
