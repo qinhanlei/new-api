@@ -315,13 +315,13 @@ func (s *BillingSession) reserveRealtime(delta int) error {
 	token := settlementToken(s.relayInfo)
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.ReserveRealtimeQuota(funding.userId, 0, delta, token, s.relayInfo.TokenUnlimited); err != nil {
+		if err := model.ReserveRealtimeQuota(funding.userId, 0, delta, token); err != nil {
 			return err
 		}
 		funding.consumed += delta
 		return nil
 	case *SubscriptionFunding:
-		return model.ReserveRealtimeQuota(0, funding.subscriptionId, delta, token, s.relayInfo.TokenUnlimited)
+		return model.ReserveRealtimeQuota(0, funding.subscriptionId, delta, token)
 	default:
 		return errors.New("unsupported realtime funding source")
 	}

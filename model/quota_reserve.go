@@ -65,7 +65,8 @@ if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   return -1
 end
 local remain = tonumber(redis.call('HGET', KEYS[1], 'RemainQuota'))
-if remain == nil or remain < tonumber(ARGV[1]) then
+local unlimited = ARGV[4] == '1' and redis.call('HGET', KEYS[1], 'UnlimitedQuota') == 'true'
+if remain == nil or (not unlimited and remain < tonumber(ARGV[1])) then
   return 0
 end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', -tonumber(ARGV[1]))
@@ -280,10 +281,11 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 // ReserveRealtimeQuota checks the available balance and reserves both sides
 // of a live response together. A lost COMMIT acknowledgement must not turn
 // into a second debit on disconnect. Redis batch writers keep their queues.
-func ReserveRealtimeQuota(walletID, subscriptionID, delta int, token *SettlementToken, unlimited bool) error {
+func ReserveRealtimeQuota(walletID, subscriptionID, delta int, token *SettlementToken) error {
 	if delta <= 0 || delta > common.MaxQuota || (walletID > 0) == (subscriptionID > 0) || token != nil && token.ID <= 0 {
 		return errors.New("invalid realtime reservation")
 	}
+	var unlimited bool
 	// Hydrate before taking any SQL locks. Cache misses inside a transaction
 	// could otherwise need a second connection or load a pre-commit balance.
 	if common.RedisEnabled {
@@ -293,9 +295,11 @@ func ReserveRealtimeQuota(walletID, subscriptionID, delta int, token *Settlement
 			}
 		}
 		if token != nil {
-			if _, err := GetTokenByKey(token.Key, false); err != nil {
+			current, err := GetTokenByKey(token.Key, false)
+			if err != nil {
 				return err
 			}
+			unlimited = current.UnlimitedQuota
 		}
 	}
 
@@ -316,10 +320,8 @@ func ReserveRealtimeQuota(walletID, subscriptionID, delta int, token *Settlement
 				return err
 			}
 			if token != nil && !batch {
-				tokenDB := tx
-				if !unlimited {
-					tokenDB = tx.Where("remain_quota >= ?", delta)
-				}
+				// A token can change limits during a live connection.
+				tokenDB := tx.Where("(unlimited_quota = ? OR remain_quota >= ?)", true, delta)
 				if err := applyTokenQuotaDelta(tokenDB, token.ID, -delta); err != nil {
 					return err
 				}
@@ -355,14 +357,10 @@ func reserveRealtimeCounters(walletID, delta int, token *SettlementToken, unlimi
 	if token == nil {
 		return nil
 	}
-	var err error
-	var result cacheQuotaResult
-	if unlimited {
-		result, err = cacheApplyTokenQuotaDelta(token.ID, token.Key, -int64(delta))
-	} else {
-		result, err = cacheTryReserveTokenQuota(token.ID, token.Key, int64(delta))
-	}
-	if err == nil && result != cacheQuotaOK {
+	// Only verified metadata and the current Redis hash can grant unlimited use.
+	result, err := common.RDB.Eval(context.Background(), tokenQuotaReserveScript,
+		[]string{getTokenCacheKey(token.Key)}, delta, token.ID, common.GetTimestamp(), unlimited).Int()
+	if err == nil && result != 1 {
 		err = errors.New("insufficient realtime token quota")
 	}
 	if err != nil && generation != "" {

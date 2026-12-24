@@ -1377,6 +1377,59 @@ func TestRealtimeFreeRateNeedsNoFunding(t *testing.T) {
 	assert.Zero(t, charged)
 }
 
+func TestRealtimeReservationUsesCurrentTokenLimit(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		name := "sql"
+		if batch {
+			name = "redis batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupTokenSettlementDB(t)
+			const id, key = 720, "realtime-token-limit"
+			seedUser(t, id, 100)
+			seedToken(t, id, id, key, 0)
+			previousBatch := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = batch
+			t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
+			var advance func(time.Duration)
+			if batch {
+				server, _, _, _ := useIndependentAuthSessionRedis(t)
+				advance = server.FastForward
+			}
+			token, err := model.GetTokenByKey(key, false)
+			require.NoError(t, err)
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: key, RelayFormat: relaytypes.RelayFormatOpenAIRealtime,
+				PriceData: types.PriceData{BillingRate: &types.BillingRateSnapshot{Rate: 1}},
+			}
+			info.Billing = &BillingSession{relayInfo: info, funding: &WalletFunding{userId: id}}
+			for _, unlimited := range []bool{false, true} {
+				info.TokenUnlimited = !unlimited // Handshake preceded the administrative change.
+				token.UnlimitedQuota = unlimited
+				require.NoError(t, token.Update())
+				if batch {
+					advance(time.Minute) // Let the mutation fence expire.
+				}
+				err := info.Billing.ReserveBeforeSubmit(30)
+				if !unlimited {
+					require.Error(t, err)
+					assert.Zero(t, info.FinalPreConsumedQuota)
+					assert.Equal(t, 100, getUserQuota(t, id))
+					continue
+				}
+				require.NoError(t, err)
+			}
+			if batch {
+				stop := model.InitBatchUpdater()
+				require.NoError(t, stop(t.Context()))
+			}
+			assert.Equal(t, 70, getUserQuota(t, id))
+			assert.Equal(t, -30, getTokenRemainQuota(t, id))
+			assert.Equal(t, 30, getTokenUsedQuota(t, id))
+		})
+	}
+}
+
 func TestRealtimeReservationWithColdOrUnavailableRedis(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		name := "direct"
@@ -1393,7 +1446,7 @@ func TestRealtimeReservationWithColdOrUnavailableRedis(t *testing.T) {
 			common.BatchUpdateEnabled = batch
 			t.Cleanup(func() { common.BatchUpdateEnabled = previousBatch })
 			token := &model.SettlementToken{ID: id, Key: key}
-			require.NoError(t, model.ReserveRealtimeQuota(id, 0, 30, token, false))
+			require.NoError(t, model.ReserveRealtimeQuota(id, 0, 30, token))
 			if batch {
 				t.Cleanup(func() { assert.NoError(t, model.SettleWalletQuota(id, -30, token)) })
 			}
@@ -1405,7 +1458,7 @@ func TestRealtimeReservationWithColdOrUnavailableRedis(t *testing.T) {
 			assert.Equal(t, 70, tok.RemainQuota)
 
 			require.NoError(t, client.Close())
-			require.Error(t, model.ReserveRealtimeQuota(id, 0, 10, token, false))
+			require.Error(t, model.ReserveRealtimeQuota(id, 0, 10, token))
 			want := 70
 			if batch {
 				want = 100
