@@ -88,6 +88,15 @@ func (*nativeRouteBilling) ReserveBeforeSubmit(int) error { return nil }
 
 func openNativeRouteTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	require.NoError(t, i18n.Init())
+	// In-memory performance samples outlive this database and would leak
+	// successful synthetic tasks into later model square queries.
+	const metrics = "perf_metrics_setting.enabled"
+	previousMetrics := config.GlobalConfig.ExportAllConfigs()[metrics]
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{metrics: "false"}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{metrics: previousMetrics}))
+	})
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -95,7 +104,7 @@ func openNativeRouteTestDB(t *testing.T) *gorm.DB {
 	// SQLite :memory: databases are private to each connection.
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.BillingRateRule{}))
 	return database
 }
 
@@ -450,7 +459,6 @@ func (b *reservingBilling) ReserveBeforeSubmit(quota int) error { return b.Reser
 func TestTaskSubmissionRunsRequestPlugins(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()
-	require.NoError(t, i18n.Init())
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis, previousErrorLog := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled, constant.ErrorLogEnabled
@@ -594,7 +602,6 @@ export function egress(ctx, req) {
 func TestNativeRouteDecodesTheIngressBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()
-	require.NoError(t, i18n.Init())
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
