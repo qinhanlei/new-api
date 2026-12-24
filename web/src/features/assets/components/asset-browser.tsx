@@ -23,14 +23,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query'
 import { Copy, History, MoreHorizontal, Plus, RefreshCw } from 'lucide-react'
-import {
-  lazy,
-  Suspense,
-  useEffect,
-  useId,
-  useState,
-  type ReactNode,
-} from 'react'
+import { lazy, Suspense, useId, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -217,9 +210,8 @@ export function AssetBrowser({
     (adding.group.GroupType !== 'LivenessFace' ||
       (addingGroup && (!addingGroup.Status || addingGroup.Status === 'active')))
   )
-  useEffect(() => {
-    if (adding && !canAddToGroup) setAdding(null)
-  }, [adding, canAddToGroup])
+  // A later refresh must not reopen an upload for a group that became unavailable.
+  if (adding && !canAddToGroup) setAdding(null)
   const remove = useMutation({
     mutationFn: (target: AssetGroupTarget) =>
       executeAssetAction<{ Status?: AssetGroup['Status'] }>(

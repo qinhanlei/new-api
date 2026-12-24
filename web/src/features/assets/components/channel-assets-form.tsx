@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import type { z } from 'zod'
@@ -86,7 +86,7 @@ export function ChannelAssetsForm(props: {
       secret_key: '',
     },
   })
-  const authType = form.watch('auth_type')
+  const authType = useWatch({ control: form.control, name: 'auth_type' })
   const mutation = useMutation({
     gcTime: 0,
     mutationFn: (values: AssetChannelUpdate) =>
@@ -123,7 +123,7 @@ export function ChannelAssetsForm(props: {
     const { secret_key, ...fields } = values
     mutation.mutate({
       ...fields,
-      ...(authType === 'aksk' && secret_key ? { secret_key } : {}),
+      ...(values.auth_type === 'aksk' && secret_key ? { secret_key } : {}),
     })
   })
   const requestChange = (target: 'list' | 'close') => {

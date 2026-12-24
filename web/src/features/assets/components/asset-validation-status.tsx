@@ -16,12 +16,31 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 
 import type { AssetValidationSummary } from '../types'
+
+// Key only this label by its deadline so a new deadline starts with a fresh clock.
+export function AssetValidationDeadline(props: {
+  deadline: number
+  before: ReactNode
+  after: ReactNode
+}) {
+  const [now, setNow] = useState(Date.now)
+  const deadline = props.deadline
+  useEffect(() => {
+    if (!Number.isFinite(deadline) || now >= deadline) return
+    const timer = window.setTimeout(
+      () => setNow(Date.now()),
+      Math.min(Math.max(0, deadline - Date.now()), 2_147_483_647)
+    )
+    return () => window.clearTimeout(timer)
+  }, [deadline, now])
+  return now < deadline ? props.before : props.after
+}
 
 export function AssetValidationStatus(props: {
   status: AssetValidationSummary['Status']
@@ -30,24 +49,7 @@ export function AssetValidationStatus(props: {
   throttleUntil?: number
 }) {
   const { t } = useTranslation()
-  const [now, setNow] = useState(Date.now)
-  const throttleUntil =
-    props.status !== 'created' &&
-    props.status !== 'expired' &&
-    !props.bindingPending &&
-    !props.needsReview
-      ? props.throttleUntil || 0
-      : 0
-  useEffect(() => {
-    const remaining = throttleUntil - Date.now()
-    if (remaining <= 0) return
-    const timer = window.setTimeout(
-      () => setNow(Date.now()),
-      Math.min(remaining, 2_147_483_647)
-    )
-    return () => window.clearTimeout(timer)
-  }, [throttleUntil, now])
-  let label = t('Awaiting verification')
+  let label: ReactNode = t('Awaiting verification')
   switch (props.status) {
     case 'creating':
       label = t('Creating verification')
@@ -71,8 +73,15 @@ export function AssetValidationStatus(props: {
   if (props.status !== 'created') {
     if (props.bindingPending) label = t('Linking person group')
     else if (props.needsReview) label = t('Result needs review')
-    else if (throttleUntil > Math.max(now, Date.now())) {
-      label = t('Waiting to retry')
+    else if (props.status !== 'expired' && props.throttleUntil) {
+      label = (
+        <AssetValidationDeadline
+          key={props.throttleUntil}
+          deadline={props.throttleUntil}
+          before={t('Waiting to retry')}
+          after={label}
+        />
+      )
     }
   }
   return <Badge variant='secondary'>{label}</Badge>

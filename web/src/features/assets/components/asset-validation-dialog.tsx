@@ -372,6 +372,12 @@ export function AssetValidationDialog(props: {
     now,
   ])
 
+  function startVerification(values: { name: string }) {
+    if (!channelAvailable || Date.now() < nextCheckAt) return
+    check.reset()
+    create.mutate(values)
+  }
+
   function continueSession(item: AssetValidationSummary) {
     if (!item.CanContinue || item.GroupId || !record.isSuccess) return
     const time = Date.now()
@@ -732,11 +738,9 @@ export function AssetValidationDialog(props: {
               <form
                 id={id}
                 className='space-y-3'
-                onSubmit={form.handleSubmit((values) => {
-                  if (!channelAvailable || Date.now() < nextCheckAt) return
-                  check.reset()
-                  create.mutate(values)
-                })}
+                onSubmit={(event) =>
+                  void form.handleSubmit(startVerification)(event)
+                }
               >
                 <FormField
                   control={form.control}

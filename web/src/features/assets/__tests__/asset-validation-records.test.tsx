@@ -582,6 +582,43 @@ test.each([
   }
 )
 
+test('an open review updates at link expiry without refetching or closing diagnostics', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-11-02T00:00:00Z'))
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'admin',
+    role: ROLE.ADMIN,
+    permissions: { admin_permissions: { channel: { read: true } } },
+  })
+  records = [
+    { ...unresolved, Status: 'unknown', ExpiresAt: Date.now() / 1000 + 60 },
+  ]
+  renderRecords()
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  fireEvent.click(
+    screen.getByRole('button', { name: 'View details: Needs investigation' })
+  )
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Diagnostics' }))
+  const requests = vi.mocked(api.get).mock.calls.length
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(59_999)
+  })
+  expect(screen.getByText(/The verification outcome is unknown/)).toBeVisible()
+  expect(screen.getByText('ValidationPending')).toBeVisible()
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1)
+  })
+  expect(screen.getByText(/The link has expired/)).toBeVisible()
+  expect(screen.getByText('ValidationPending')).toBeVisible()
+  expect(api.get).toHaveBeenCalledTimes(requests)
+})
+
 test('an open verification record updates after its cooldown without refreshing the record', async () => {
   vi.useFakeTimers()
   vi.setSystemTime(new Date('2026-11-02T00:00:00Z'))

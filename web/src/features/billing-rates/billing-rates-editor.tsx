@@ -17,8 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useFieldArray, useForm } from 'react-hook-form'
+import { useEffect, useEffectEvent, useMemo, useState } from 'react'
+import { useFieldArray, useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -133,7 +133,7 @@ function RateForm(props: {
     defaultValues: { entries: initialEntries },
   })
   const fieldArray = useFieldArray({ control: form.control, name: 'entries' })
-  const entries = form.watch('entries')
+  const entries = useWatch({ control: form.control, name: 'entries' })
   const valid = billingRatesFormSchema.safeParse({ entries }).success
   const changes = valid
     ? billingRateChanges(
@@ -145,12 +145,13 @@ function RateForm(props: {
     : []
   const dirty = changes.length > 0 || !valid
   const tooManyChanges = changes.length > 200
-  const dirtyCallback = useRef(props.onDirtyChange)
-  dirtyCallback.current = props.onDirtyChange
+  const notifyDirty = useEffectEvent((value: boolean) => {
+    props.onDirtyChange?.(value)
+  })
   useEffect(() => {
-    dirtyCallback.current?.(dirty)
+    notifyDirty(dirty)
   }, [dirty])
-  useEffect(() => () => dirtyCallback.current?.(false), [])
+  useEffect(() => () => notifyDirty(false), [])
   const notifyPending = props.onPendingChange
   const pending = props.save.isPending
   useEffect(() => {

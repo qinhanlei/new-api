@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useId, useRef, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -78,7 +78,7 @@ export function AssetCreateDialog({
     resolver: zodResolver(assetCreateSchema(t)),
     defaultValues: { name: '', source: 'url', url: '' },
   })
-  const url = form.watch('url')
+  const url = useWatch({ control: form.control, name: 'url' })
   const automaticName = deriveAssetName(
     file ? { fileName: file.name } : { url }
   )
@@ -178,6 +178,12 @@ export function AssetCreateDialog({
       submitting.current = false
     },
   })
+  function submitAsset(values: AssetFormValues) {
+    if (submitting.current || !canSubmit || currentFileError) return
+    submitting.current = true
+    mutation.mutate({ values, selectedFile: file })
+  }
+
   return (
     <Dialog
       open
@@ -213,11 +219,7 @@ export function AssetCreateDialog({
         <form
           id={id}
           className='space-y-4'
-          onSubmit={form.handleSubmit((values) => {
-            if (submitting.current || !canSubmit || currentFileError) return
-            submitting.current = true
-            mutation.mutate({ values, selectedFile: file })
-          })}
+          onSubmit={(event) => void form.handleSubmit(submitAsset)(event)}
         >
           <FormField
             control={form.control}
