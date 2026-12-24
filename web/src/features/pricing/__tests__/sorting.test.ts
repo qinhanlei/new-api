@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useSearch } from '@tanstack/react-router'
-import { renderHook } from '@testing-library/react'
+import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { SORT_OPTIONS } from '../constants'
@@ -78,6 +78,46 @@ const models = [
 ]
 
 describe('price sorting', () => {
+  test('resorts by the selected group, applying user rates once and keeping free prices first', () => {
+    const offers = [
+      pricingModel('flat', {
+        quota_type: 1,
+        model_price: 4,
+        enable_groups: ['default', 'vip'],
+        group_ratio: { default: 1, vip: 1 },
+      }),
+      pricingModel('expression', {
+        billing_mode: 'tiered_expr',
+        billing_expr: 'tier("request", fixed(10))',
+        enable_groups: ['default', 'vip'],
+        group_ratio: { default: 0.5, vip: 1 },
+        effective_rates: {
+          default: {
+            rate: 0.6,
+            source: 'user',
+            version: 1,
+            model_name: 'expression',
+          },
+          vip: {
+            rate: 0,
+            source: 'group',
+            version: 0,
+            model_name: 'expression',
+          },
+        },
+      }),
+    ]
+    vi.mocked(useSearch).mockReturnValue({
+      sort: SORT_OPTIONS.REQUEST_PRICE_LOW,
+    })
+    const { result } = renderHook(() => useFilters(offers))
+    expect(result.current.filteredModels[0]?.model_name).toBe('expression')
+    act(() => result.current.setGroupFilter('default'))
+    expect(result.current.filteredModels[0]?.model_name).toBe('flat')
+    act(() => result.current.setGroupFilter('vip'))
+    expect(result.current.filteredModels[0]?.model_name).toBe('expression')
+  })
+
   test.each([
     [
       SORT_OPTIONS.INPUT_PRICE_LOW,

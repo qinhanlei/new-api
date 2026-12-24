@@ -100,60 +100,64 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		}
 		return updates, nil
 	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+	db := DB.Session(&gorm.Session{Logger: logger.Discard})
+	sqlite := common.UsingMainDatabase(common.DatabaseTypeSQLite)
+	var storedKey string
+	var updates map[string]any
+	if sqlite {
 		lock := sqliteChannelKeyLock(channelID)
 		lock.Lock()
 		defer lock.Unlock()
-		err := DB.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("id = ?", channelID).First(&channel).Error; err != nil {
-				return err
-			}
-			stored := channel.Key
-			updates, err := changes()
-			if err != nil {
-				return err
-			}
-			if len(updates) == 0 {
-				return nil
-			}
-			if keyChanged {
-				if err := GuardAssetChannelMutation(tx, &channel, nil); err != nil {
-					return err
-				}
-			}
-			result := tx.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return ErrChannelKeyChanged
-			}
-			written = true
-			return nil
-		})
+		if err := db.Where("id = ?", channelID).First(&channel).Error; err != nil {
+			return nil, err
+		}
+		// The callback can use DB itself. Leave SQLite's single connection
+		// available, then compare the original key in the guarded write.
+		storedKey = channel.Key
+		var err error
+		updates, err = changes()
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		err := DB.Transaction(func(tx *gorm.DB) error {
+		if len(updates) == 0 {
+			return &channel, nil
+		}
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		assets, err := lockChannelAssets(tx)
+		if err != nil {
+			return err
+		}
+		if !sqlite {
 			if err := lockForUpdate(tx).Where("id = ?", channelID).First(&channel).Error; err != nil {
 				return err
 			}
-			updates, err := changes()
+			updates, err = changes()
 			if err != nil || len(updates) == 0 {
 				return err
 			}
-			if keyChanged {
-				if err := GuardAssetChannelMutation(tx, &channel, nil); err != nil {
-					return err
-				}
-			}
-			written = true
-			return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
-		})
-		if err != nil {
-			return nil, err
 		}
+		if assets && (keyChanged || channel.ChannelInfo.IsMultiKey) {
+			if err := checkAssetChannelResources(tx, []int{channelID}); err != nil {
+				return err
+			}
+		}
+		query := tx.Model(&Channel{}).Where("id = ?", channelID)
+		if sqlite {
+			query = query.Where(map[string]any{"key": storedKey})
+		}
+		result := query.Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if sqlite && result.RowsAffected != 1 {
+			return ErrChannelKeyChanged
+		}
+		written = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if written {
 		defer BumpSyncTopic(SyncTopicChannels)
@@ -188,7 +192,12 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 	}
 	var statusChanged bool
 	var enabled bool
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	db := DB.Session(&gorm.Session{Logger: logger.Discard})
+	err := db.Transaction(func(tx *gorm.DB) error {
+		assets, err := lockChannelAssets(tx)
+		if err != nil {
+			return err
+		}
 		var channels []*Channel
 		if err := lockForUpdate(tx).Where("type = ?", constant.ChannelTypeTaskPlugin).Order("id").Find(&channels).Error; err != nil {
 			return err
@@ -217,8 +226,8 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 			"other_info":   target.OtherInfo,
 			"channel_info": target.ChannelInfo,
 		}
-		if target.Key != key {
-			if err := GuardAssetChannelMutation(tx, target, nil); err != nil {
+		if assets && (target.Key != key || target.ChannelInfo.IsMultiKey) {
+			if err := checkAssetChannelResources(tx, []int{channelID}); err != nil {
 				return err
 			}
 		}
@@ -295,6 +304,10 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 	// Failed SQL must not include a credential, including in debug mode.
 	db := DB.WithContext(ctx).Session(&gorm.Session{Logger: logger.Discard})
 	err := db.Transaction(func(tx *gorm.DB) error {
+		assets, err := lockChannelAssets(tx)
+		if err != nil {
+			return err
+		}
 		if err := lockForUpdate(tx).Where("id = ?", channelID).First(&channel).Error; err != nil {
 			return err
 		}
@@ -325,8 +338,8 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 		if len(updates) == 0 {
 			return nil
 		}
-		if keyChanged {
-			if err := GuardAssetChannelMutation(tx, &channel, nil); err != nil {
+		if assets && (keyChanged || channel.ChannelInfo.IsMultiKey) {
+			if err := checkAssetChannelResources(tx, []int{channelID}); err != nil {
 				return err
 			}
 		}

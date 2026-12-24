@@ -61,7 +61,7 @@ func assetTestDatabase(t *testing.T) {
 	previousDB, previousType := model.DB, common.MainDatabaseType()
 	model.DB = database
 	common.SetMainDatabaseType(dbType)
-	tables := append(model.AssetModels(), &model.Option{}, &model.Channel{}, &model.Task{}, &model.Ability{}, &model.User{}, &model.Token{}, &model.UserSession{}, &model.UserAccessToken{})
+	tables := append(model.AssetModels(), &model.Option{}, &model.Channel{}, &model.Task{}, &model.SystemTask{}, &model.Ability{}, &model.User{}, &model.Token{}, &model.UserSession{}, &model.UserAccessToken{})
 	for range 2 {
 		require.NoError(t, database.AutoMigrate(tables...))
 	}
@@ -1402,6 +1402,8 @@ func TestAssetOptionCollationAliasesCannotOverwriteSecrets(t *testing.T) {
 
 func TestAssetExpiredUsesSkipActiveHeadOfBatch(t *testing.T) {
 	assetTestDatabase(t)
+	asset := model.Asset{ID: 1, PublicID: model.NewAssetID(), LastInferenceAt: 500}
+	require.NoError(t, model.DB.Create(&asset).Error)
 	tasks := make([]model.Task, 0, 202)
 	uses := make([]model.AssetUse, 0, 204)
 	for i := range 200 {
@@ -1423,7 +1425,12 @@ func TestAssetExpiredUsesSkipActiveHeadOfBatch(t *testing.T) {
 	require.NoError(t, model.DB.Order("id").Find(&remaining).Error)
 	require.Len(t, remaining, 201)
 	assert.Equal(t, "active-0", remaining[0].TaskID)
+	assert.True(t, remaining[0].Committed)
 	assert.Equal(t, "recent-orphan", remaining[200].TaskID)
+	assert.False(t, remaining[200].Committed)
+	require.NoError(t, model.CommitAssetUses(t.Context(), "active-0"))
+	require.NoError(t, model.DB.First(&asset, asset.ID).Error)
+	assert.Equal(t, int64(500), asset.LastInferenceAt, "recovery cannot replace a more recent inference")
 }
 
 func TestAssetUnknownCreateReconcilesBeforeFailing(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -339,6 +340,86 @@ func useScheduledChannelDatabase(t *testing.T) {
 	}
 	require.NoError(t, db.Raw(query).Scan(&version).Error)
 	t.Logf("database: %s %s", dialect, version)
+}
+
+func TestChannelCredentialWritesRespectAssetOwnership(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}, &AssetGroupReplica{}))
+	t.Cleanup(func() { assert.NoError(t, DB.Migrator().DropTable(&Option{}, &AssetGroupReplica{})) })
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Name: "owned", Key: "original"}
+	require.NoError(t, DB.Create(&channel).Error)
+	_, err := UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+		stored.OtherInfo = `{"healthy":true}`
+		return nil
+	})
+	require.NoError(t, err)
+	storage, err := LoadAssetStorageConfig(t.Context())
+	require.NoError(t, err)
+	assert.True(t, storage.CursorSecret == "", "credential writes must not initialize storage secrets")
+	config, err := LoadAssetChannelConfig(t.Context(), channel.Id)
+	require.NoError(t, err)
+	config.ChannelScope = AssetChannelScope(&channel)
+	require.NoError(t, SaveAssetChannelConfig(t.Context(), channel.Id, config))
+	require.NoError(t, DB.Create(&AssetGroupReplica{GroupID: 1, ChannelID: channel.Id, State: AssetReady}).Error)
+
+	for _, path := range []string{"refresh", "login", "scheduled"} {
+		t.Run(path, func(t *testing.T) {
+			config, err := LoadAssetChannelConfig(t.Context(), channel.Id)
+			require.NoError(t, err)
+			saved := make(chan error, 1)
+			go func() { saved <- SaveAssetChannelConfig(t.Context(), channel.Id, config) }()
+			// An explicit empty key is a replacement on this path. The whole
+			// credential update must fail even when the channel config is saved.
+			clearKey := func(stored *Channel) error {
+				stored.Key = ""
+				stored.Status = common.ChannelStatusAutoDisabled
+				return nil
+			}
+			switch path {
+			case "refresh":
+				_, err = UpdateChannelLocked(channel.Id, clearKey)
+			case "login":
+				err = UpdateTaskPluginChannelLocked(channel.Id, func(stored *Channel, _ []*Channel) error {
+					return clearKey(stored)
+				})
+			case "scheduled":
+				_, err = UpdateScheduledChannelLocked(t.Context(), channel.Id, clearKey)
+			}
+			require.NoError(t, <-saved)
+			require.ErrorIs(t, err, ErrAssetInUse)
+			stored, err := GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, channel.Key, stored.Key)
+			assert.Equal(t, channel.Status, stored.Status)
+		})
+	}
+
+	// Damaged storage settings must neither block status updates nor
+	// disable asset ownership checks when credentials change.
+	require.NoError(t, DB.Model(&Option{Key: system_setting.AssetStorageOption}).UpdateColumn("value", "{").Error)
+	_, err = LoadAssetStorageConfig(t.Context())
+	require.Error(t, err)
+	_, err = UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+		stored.ChannelInfo.IsMultiKey = true
+		return nil
+	})
+	require.ErrorIs(t, err, ErrAssetInUse)
+	_, err = UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+		stored.Key = "other-account"
+		return nil
+	})
+	require.ErrorIs(t, err, ErrAssetInUse)
+	_, err = UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+		stored.Status = common.ChannelStatusAutoDisabled
+		return nil
+	})
+	require.NoError(t, err)
+	stored, err := GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.False(t, stored.ChannelInfo.IsMultiKey)
+	assert.Equal(t, channel.Key, stored.Key)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, stored.Status)
+	assert.JSONEq(t, `{"healthy":true}`, stored.OtherInfo)
 }
 
 func TestScheduledChannelLockedStatus(t *testing.T) {

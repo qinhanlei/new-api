@@ -1815,6 +1815,15 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 		return false
 	}
 	sanitized := sanitizedTaskPluginError(taskErr.StatusCode, taskErr.Message)
+	// Native renderers use gateway asset codes. Keep the sanitized message
+	// so internal failure details stay private.
+	if taskErr.Code == "InvalidAssetReference" || len(service.TaskAssetReferences(c)) > 0 {
+		switch taskErr.Code {
+		case "InvalidAssetReference", "AssetNotReady", "AssetFailed", "AssetStorageDisabled", "AssetUnavailable", "ResourceNotFound", "AccessDenied":
+			sanitized.Code = taskErr.Code
+			sanitized.Retryable = taskErr.Code == "AssetNotReady"
+		}
+	}
 	if requestplugin.Stopped(taskErr) {
 		// A request plugin's stop keeps its code and message, as on chat
 		// routes.

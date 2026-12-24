@@ -621,7 +621,7 @@ it('switches provider group prices, localized conditions and examples, and shows
   expect(within(panel).getByText('$0.5')).toBeVisible()
 })
 
-function renderModelDetails(target: PricingModel) {
+function renderModelDetails(target: PricingModel, group = 'default') {
   vi.spyOn(api, 'get').mockResolvedValue({ data: { data: { groups: [] } } })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -631,8 +631,8 @@ function renderModelDetails(target: PricingModel) {
     <QueryClientProvider client={client}>
       <ModelDetailsContent
         model={target}
-        groupRatio={{ default: 2 }}
-        usableGroup={{ default: { desc: '', ratio: 2 } }}
+        groupRatio={{ [group]: 2 }}
+        usableGroup={{ [group]: { desc: '', ratio: 2 } }}
         endpointMap={{}}
         autoGroups={[]}
         priceRate={1}
@@ -642,6 +642,30 @@ function renderModelDetails(target: PricingModel) {
     </QueryClientProvider>
   )
 }
+
+it.each([0, 1])(
+  'keeps base prices separate from a real _base group for quota type %i',
+  (quotaType) => {
+    renderModelDetails(
+      {
+        id: 2,
+        model_name: 'plain',
+        quota_type: quotaType,
+        model_price: 10,
+        model_ratio: 5,
+        completion_ratio: 2,
+        enable_groups: ['_base'],
+        effective_rates: {
+          _base: { model_name: 'plain', source: 'user', version: 1, rate: 0.6 },
+        },
+      },
+      '_base'
+    )
+    const base = screen.getByRole('heading', { name: 'Base Price' })
+    expect(base.closest('section')).toHaveTextContent('$10')
+    expect(screen.getByRole('row', { name: /_base/ })).toHaveTextContent('$6')
+  }
+)
 
 it('shows the chat token price beside a plugin that cannot use it when ordinary requests still pay it', async () => {
   renderModelDetails({

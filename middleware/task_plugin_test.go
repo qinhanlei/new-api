@@ -1612,6 +1612,35 @@ export const native = {error: function(ctx, error) {
 	assert.NotContains(t, recorder.Body.String(), "upstream.invalid")
 	assert.NotContains(t, recorder.Body.String(), "secret")
 	assert.NotContains(t, recorder.Body.String(), "password")
+
+	for _, tc := range []struct {
+		code, wantCode       string
+		status               int
+		hasAssets, retryable bool
+	}{
+		{"AssetUnavailable", "server_error", http.StatusInternalServerError, false, true},
+		{"AssetUnavailable", "AssetUnavailable", http.StatusInternalServerError, true, false},
+		{"AssetNotReady", "AssetNotReady", http.StatusConflict, true, true},
+		{"unknown_provider_error", "request_conflict", http.StatusConflict, true, false},
+	} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = c.Request
+		ctx.Set(jsplugin.ContextKeyPinnedRoute, jsplugin.PinnedRoute{Plugin: plugin})
+		ctx.Set(jsplugin.ContextKeyRouteRequest, jsplugin.RouteRequestContext{Path: "/vendor/failure", Method: http.MethodPost})
+		if tc.hasAssets {
+			ctx.Set(jsplugin.ContextKeyAssetReferences, []string{"asset-na-test"})
+		}
+		require.True(t, RespondTaskPluginError(ctx, &dto.TaskError{Code: tc.code, Message: "failure detail", StatusCode: tc.status}))
+		var body dto.TaskPluginError
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+		assert.Equal(t, tc.status, recorder.Code)
+		assert.Equal(t, tc.wantCode, body.Code)
+		assert.Equal(t, tc.retryable, body.Retryable)
+		if tc.status >= 500 {
+			assert.Equal(t, "Task request failed", body.Message)
+		}
+	}
 }
 
 func TestTaskPluginErrorFallbackIsSanitized(t *testing.T) {
@@ -2377,15 +2406,11 @@ func pinTaskPluginRoute(plugin *jsplugin.LoadedPlugin, routeIndex int) gin.Handl
 	}
 }
 
-func setupTaskPluginRouteDB(t *testing.T) {
+func openRoutingTestDB(t *testing.T, dialect common.DatabaseType) *gorm.DB {
 	t.Helper()
-	previousDB := model.DB
-	previousType := common.MainDatabaseType()
-	dialect := common.DatabaseType(os.Getenv("TEST_TASK_DB_DIALECT"))
 	var driver gorm.Dialector
 	switch dialect {
-	case "", common.DatabaseTypeSQLite:
-		dialect = common.DatabaseTypeSQLite
+	case common.DatabaseTypeSQLite:
 		driver = sqlite.Open(":memory:")
 	case common.DatabaseTypeMySQL:
 		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
@@ -2396,19 +2421,33 @@ func setupTaskPluginRouteDB(t *testing.T) {
 	default:
 		t.Fatalf("unsupported test dialect %q", dialect)
 	}
-	database, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("troute_%d_", time.Now().UnixNano())}})
+	// Prefix every table before the first write, even when a developer
+	// supplies a database shared with other test suites.
+	database, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "route_" + common.GetUUID()[:12] + "_"}})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	if dialect == common.DatabaseTypeSQLite {
 		sqlDB.SetMaxOpenConns(1)
 	}
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	return database
+}
+
+func setupTaskPluginRouteDB(t *testing.T) {
+	t.Helper()
+	previousDB := model.DB
+	previousType := common.MainDatabaseType()
+	dialect := common.DatabaseType(os.Getenv("TEST_TASK_DB_DIALECT"))
+	if dialect == "" {
+		dialect = common.DatabaseTypeSQLite
+	}
+	database := openRoutingTestDB(t, dialect)
 	require.NoError(t, database.AutoMigrate(&model.Task{}))
 	model.DB = database
 	common.SetMainDatabaseType(dialect)
 	t.Cleanup(func() {
 		_ = database.Migrator().DropTable(&model.Task{})
-		_ = sqlDB.Close()
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
 	})
@@ -2489,44 +2528,41 @@ export function extractAssetReferences(ctx) { if (!ctx.normalized) { %s }; retur
 	}
 }
 
-func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
+func setupChannelRoutingTestDB(t *testing.T, dialect string, tables ...any) *gorm.DB {
 	t.Helper()
-	dsn := ""
-	if dialect != "sqlite" {
-		dsn = os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
-		if dsn == "" {
-			t.Skip("database test DSN not configured")
-		}
+	if dialect != "sqlite" && os.Getenv("TEST_"+strings.ToUpper(dialect)+"_DSN") == "" {
+		t.Skip("database test DSN not configured")
 	}
-	previousDB, previousMain, previousLog := model.DB, common.MainDatabaseType(), common.LogDatabaseType()
-	previousPath, previousMaster := common.SQLitePath, common.IsMasterNode
-	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
-	common.SQLitePath, common.IsMasterNode = t.TempDir()+"/routing.db", false
-	common.RedisEnabled = false
-	t.Setenv("SQL_DSN", dsn)
-	require.NoError(t, model.InitDB())
-	database := model.DB
-	// Every table belongs to this run, including when a developer points
-	// a test DSN at a database shared with another test suite.
-	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}))
+	database := openRoutingTestDB(t, common.DatabaseType(dialect))
+	if len(tables) == 0 {
+		tables = []any{&model.Channel{}, &model.Ability{}, &model.Task{}}
+	}
+	require.NoError(t, database.AutoMigrate(tables...))
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousMaster, previousCache, previousRedis := common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled
+	common.IsMasterNode, common.RedisEnabled = false, false
+	t.Setenv("LOG_SQL_DSN", "")
+	model.DB = database
+	common.SetMainDatabaseType(common.DatabaseType(dialect))
+	// Initialize quoted column names without running startup writes.
+	require.NoError(t, model.InitLogDB())
 	t.Cleanup(func() {
-		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
-			require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
+		for _, table := range tables {
+			assert.NoError(t, database.Unscoped().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
 		}
 		common.MemoryCacheEnabled = true
 		model.InitChannelCache()
-		require.NoError(t, database.Migrator().DropTable(&model.Ability{}, &model.Channel{}, &model.Task{}))
+		assert.NoError(t, database.Migrator().DropTable(tables...))
 		model.DB = previousDB
+		common.SetMainDatabaseType(previousMain)
+		assert.NoError(t, model.InitLogDB())
+		model.LOG_DB = previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
-		common.SQLitePath, common.IsMasterNode = previousPath, previousMaster
-		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled = previousMaster, previousCache, previousRedis
 		if previousDB != nil {
 			model.InitChannelCache()
 		}
-		sqlDB, err := database.DB()
-		require.NoError(t, err)
-		require.NoError(t, sqlDB.Close())
 	})
 	query := "SELECT version()"
 	if dialect == "sqlite" {
@@ -2545,9 +2581,8 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios)) })
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			database := setupChannelRoutingTestDB(t, dialect)
-			tables := append(model.AssetModels(), &model.Channel{}, &model.Ability{}, &model.Task{})
-			require.NoError(t, database.AutoMigrate(tables...))
+			tables := append(model.AssetModels(), &model.Channel{}, &model.Ability{}, &model.Task{}, &model.SystemTask{}, &model.User{}, &model.Option{})
+			database := setupChannelRoutingTestDB(t, dialect, tables...)
 
 			for _, memoryCache := range []bool{false, true} {
 				t.Run(fmt.Sprintf("memory_cache=%t", memoryCache), func(t *testing.T) {
@@ -3340,49 +3375,8 @@ func TestVideoAssetSubmissionCompatibility(t *testing.T) {
 
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			dsn := ""
-			if dialect != "sqlite" {
-				dsn = os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
-				if dsn == "" {
-					t.Skip("database test DSN not configured")
-				}
-			}
-			previousDB, previousMain, previousLog := model.DB, common.MainDatabaseType(), common.LogDatabaseType()
-			previousPath, previousMaster := common.SQLitePath, common.IsMasterNode
-			previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
-			common.SQLitePath, common.IsMasterNode = t.TempDir()+"/video-assets.db", false
-			common.RedisEnabled = false
-			t.Setenv("SQL_DSN", dsn)
-			require.NoError(t, model.InitDB())
-			database := model.DB
-			database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "video_assets_" + common.GetUUID()[:8] + "_"}
-			tables := append(model.AssetModels(), &model.Channel{}, &model.Ability{}, &model.Task{}, &model.User{}, &model.Token{}, &model.Option{})
-			require.NoError(t, database.AutoMigrate(tables...))
-			t.Cleanup(func() {
-				for _, table := range tables {
-					require.NoError(t, database.Unscoped().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
-				}
-				common.MemoryCacheEnabled = true
-				model.InitChannelCache()
-				require.NoError(t, database.Migrator().DropTable(tables...))
-				model.DB = previousDB
-				common.SetDatabaseTypes(previousMain, previousLog)
-				common.SQLitePath, common.IsMasterNode = previousPath, previousMaster
-				common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
-				if previousDB != nil {
-					model.InitChannelCache()
-				}
-				sqlDB, err := database.DB()
-				require.NoError(t, err)
-				require.NoError(t, sqlDB.Close())
-			})
-			query := "SELECT version()"
-			if dialect == "sqlite" {
-				query = "SELECT sqlite_version()"
-			}
-			var version string
-			require.NoError(t, database.Raw(query).Scan(&version).Error)
-			t.Logf("database version: %s", version)
+			tables := append(model.AssetModels(), &model.Channel{}, &model.Ability{}, &model.Task{}, &model.SystemTask{}, &model.User{}, &model.Token{}, &model.Option{})
+			database := setupChannelRoutingTestDB(t, dialect, tables...)
 
 			for _, memoryCache := range []bool{false, true} {
 				t.Run(fmt.Sprintf("memory_cache=%t", memoryCache), func(t *testing.T) {

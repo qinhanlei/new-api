@@ -179,13 +179,13 @@ export function formatPrice(
  */
 export function formatGroupPrice(
   model: PricingModel,
-  group: string,
+  group: string | null,
   type: PriceType,
   tokenUnit: TokenUnit,
   showWithRecharge = false,
   priceRate = 1,
   usdExchangeRate = 1,
-  groupRatio: Record<string, number>
+  groupRatio?: Record<string, number>
 ): string {
   if (model.quota_type === QUOTA_TYPE_VALUES.REQUEST) {
     return '-'
@@ -214,11 +214,11 @@ export function formatGroupPrice(
  */
 export function formatFixedPrice(
   model: PricingModel,
-  group: string,
+  group: string | null,
   showWithRecharge = false,
   priceRate = 1,
   usdExchangeRate = 1,
-  groupRatio: Record<string, number>
+  groupRatio?: Record<string, number>
 ): string {
   if (model.quota_type !== QUOTA_TYPE_VALUES.REQUEST) {
     return '-'

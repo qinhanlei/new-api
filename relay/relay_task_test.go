@@ -624,6 +624,7 @@ func TestSharedEndpointBillingKeepsOrdinaryAndPluginPricesSeparate(t *testing.T)
 // need the plugin's own price. Chat request quantities (token counts, bare
 // image_count) never price a task, for any model.
 func TestRelayTaskSubmitPricesModelsAPluginAlsoRelays(t *testing.T) {
+	setupRelayChannelDB(t)
 	require.NoError(t, i18n.Init())
 	const chatRoute = `[{incoming_path:"/v1/chat/completions",upstream_path:"/v1/chat/completions"}]`
 	const tokenExpr = `tier("tokens", p * 2 + c * 8)`

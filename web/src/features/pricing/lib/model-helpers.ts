@@ -53,9 +53,11 @@ export function getConfiguredGroupRatio(
 /** Effective sales rates replace group pricing; explicit free rates remain zero. */
 export function getModelBillingRate(
   model: PricingModel,
-  group: string,
+  group: string | null,
   fallback = model.group_ratio ?? {}
 ): number {
+  // The base price has no group. Even "_base" can be a real group name.
+  if (group === null) return 1
   const rate = model.effective_rates?.[group]?.rate
   return rate != null && Number.isFinite(rate) && rate >= 0
     ? rate

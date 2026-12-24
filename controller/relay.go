@@ -879,6 +879,15 @@ func executeTaskSubmissionWith(
 		return nil, taskErr
 	}
 	durable = true
+	if len(service.TaskAssetReferences(c)) > 0 {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+		if err := model.CommitAssetUses(cleanup, task.TaskID); err != nil {
+			// The task is durable. The asset worker can confirm its references
+			// later without resubmitting or refunding the task.
+			logger.LogError(c, common.LogText("Unable to update asset references for the submitted task"))
+		}
+		cancel()
+	}
 	requestplugin.TaskCreated(c)
 	if immediateTerminal {
 		// Reported once settled, whatever the settlement did.

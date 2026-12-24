@@ -2,12 +2,15 @@ package openai
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hosttypes "github.com/QuantumNous/new-api/types"
@@ -19,19 +22,16 @@ import (
 
 type realtimeRateReservation struct {
 	targets []int
-	fail    bool
+	failure error
 }
 
 func (r *realtimeRateReservation) ReserveBeforeSubmit(quota int) error {
 	r.targets = append(r.targets, quota)
-	if r.fail {
-		return errors.New("insufficient quota")
-	}
-	return nil
+	return r.failure
 }
 func (r *realtimeRateReservation) Reserve(quota int) error { return r.ReserveBeforeSubmit(quota) }
 func (r *realtimeRateReservation) GetPreConsumedQuota() int {
-	if len(r.targets) == 0 || r.fail {
+	if len(r.targets) == 0 || r.failure != nil {
 		return 0
 	}
 	return r.targets[len(r.targets)-1]
@@ -65,7 +65,10 @@ func TestRealtimeRateReservationsUseCumulativeUsageOnceOnClose(t *testing.T) {
 				_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "done"), time.Now().Add(time.Second))
 			}))
 			defer upstream.Close()
-			billing := &realtimeRateReservation{fail: fail}
+			billing := &realtimeRateReservation{}
+			if fail {
+				billing.failure = errors.New("insufficient quota")
+			}
 			type outcome struct {
 				usage *dto.RealtimeUsage
 				err   error
@@ -145,4 +148,97 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	filtered := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
 	observeStreamChoices(filtered, `{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`, map[string]struct{}{}, &names)
 	assert.True(t, filtered.PerformanceBusinessRejection)
+}
+
+func TestRealtimeImageCachePricing(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	const expr = `tier("base", p*5 + cr*1.25 + img*8 + img_cr*2 + img_o*3)`
+	rate := &hosttypes.BillingRateSnapshot{Rate: 1, Source: "user"}
+	billing := &realtimeRateReservation{}
+	info := &relaycommon.RelayInfo{
+		Billing: billing, PriceData: hosttypes.PriceData{BillingRate: rate},
+		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+			BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+			QuotaPerUnit: 1_000_000, GroupRatio: 1, BillingRate: rate,
+		},
+	}
+	var tracker realtimeUsageTracker
+	usage := &dto.RealtimeUsage{InputTokens: 100, TotalTokens: 100, InputTokenDetails: dto.InputTokenDetails{
+		ImageTokens: 40, CachedTokens: 25, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: new(25), TextTokens: new(0)},
+	}}
+	quota, err := tracker.chargeResponse(ctx, info, usage)
+	require.NoError(t, err)
+	assert.Equal(t, 470, quota) // 60 text, 15 uncached images, 25 cached images.
+	_, err = tracker.chargeResponse(ctx, info, usage)
+	require.NoError(t, err)
+	// A later segment without a breakdown must not reclassify earlier images.
+	_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{
+		InputTokens: 12, OutputTokens: 5, TotalTokens: 17,
+		InputTokenDetails:  dto.InputTokenDetails{CachedTokens: 4, ImageTokens: 2},
+		OutputTokenDetails: dto.OutputTokenDetails{ImageTokens: 5},
+	})
+	require.NoError(t, err)
+	// An impossible cached count would look valid once merged with earlier usage.
+	_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{
+		InputTokens: 12, TotalTokens: 12,
+		InputTokenDetails: dto.InputTokenDetails{CachedTokens: 4, ImageTokens: 2, CachedTokensDetails: &dto.CachedTokenDetails{ImageTokens: new(3)}},
+	})
+	require.NoError(t, err)
+	// Without a cache split, this segment alone uses the generic overlap fallback.
+	_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{
+		InputTokens: 100, TotalTokens: 100,
+		InputTokenDetails: dto.InputTokenDetails{CachedTokens: 100, ImageTokens: 100},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{470, 940, 1006, 1057, 1982}, billing.targets)
+	total := tracker.finish(ctx, info)
+	require.NotNil(t, total.InputTokenDetails.CachedTokensDetails)
+	assert.Equal(t, &dto.CachedTokenDetails{ImageTokens: new(50), TextTokens: new(0)}, total.InputTokenDetails.CachedTokensDetails)
+	assert.Equal(t, 5, total.OutputTokenDetails.ImageTokens)
+	assert.Equal(t, 25, *usage.InputTokenDetails.CachedTokensDetails.ImageTokens)
+}
+
+func TestRealtimeResponseCostsAndFinalUsage(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{OriginModelName: "realtime-rate-test", PriceData: hosttypes.PriceData{
+		ModelRatio: 1, BillingRate: &hosttypes.BillingRateSnapshot{Rate: 0.6, Source: "user"},
+	}}
+	segment := &dto.RealtimeUsage{InputTokens: 10, TotalTokens: 10, InputTokenDetails: dto.InputTokenDetails{TextTokens: 10}}
+	t.Run("report each response and include unfinished local input once", func(t *testing.T) {
+		billing := &realtimeRateReservation{}
+		info.Billing = billing
+		var tracker realtimeUsageTracker
+		for range 2 {
+			cost, err := tracker.chargeResponse(ctx, info, segment)
+			require.NoError(t, err)
+			assert.Equal(t, 6, cost)
+		}
+		tracker.record(5, 0, true)
+		assert.Equal(t, 25, tracker.finish(ctx, info).TotalTokens)
+		assert.Equal(t, 25, tracker.finish(ctx, info).TotalTokens)
+		assert.Equal(t, []int{6, 12, 15}, billing.targets)
+	})
+	t.Run("invalid usage cannot wrap or overwrite a prior response", func(t *testing.T) {
+		billing := &realtimeRateReservation{}
+		info.Billing = billing
+		var tracker realtimeUsageTracker
+		_, err := tracker.chargeResponse(ctx, info, segment)
+		require.NoError(t, err)
+		for _, invalid := range []int{-1, math.MaxInt} {
+			_, err = tracker.chargeResponse(ctx, info, &dto.RealtimeUsage{TotalTokens: invalid, InputTokens: invalid})
+			require.Error(t, err)
+		}
+		assert.Equal(t, 10, tracker.finish(ctx, info).TotalTokens)
+		assert.Equal(t, []int{6}, billing.targets)
+	})
+	t.Run("no retry after ambiguous commit", func(t *testing.T) {
+		billing := &realtimeRateReservation{failure: model.ErrSettlementCommitUnknown}
+		info.Billing = billing
+		var tracker realtimeUsageTracker
+		_, err := tracker.chargeResponse(ctx, info, segment)
+		require.ErrorIs(t, err, model.ErrSettlementCommitUnknown)
+		assert.Equal(t, 10, tracker.finish(ctx, info).TotalTokens)
+		assert.True(t, info.RealtimeCommitUnknown)
+		assert.Equal(t, []int{6}, billing.targets)
+	})
 }

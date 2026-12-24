@@ -82,6 +82,8 @@ function DetailPreview(props: {
   const table = useReactTable({
     data: [makeLog(props.other, props.type)],
     columns: useCommonLogsColumns(props.isAdmin, false),
+    // Match UsageLogsTable so language changes cannot trigger a page reset loop.
+    manualPagination: true,
     getCoreRowModel: getCoreRowModel(),
   })
   const cell = table

@@ -475,23 +475,28 @@ func ReleaseAssetUses(ctx context.Context, taskID string) error {
 	return protectedAssetDB(ctx).Where("task_id = ?", taskID).Delete(&AssetUse{}).Error
 }
 
+// CommitAssetUses can run from the submitter or the asset worker. Claim
+// pending references in the same transaction as updating the last use, so
+// either caller can safely retry after a failed write.
 func CommitAssetUses(ctx context.Context, taskID string) error {
 	return protectedAssetDB(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&AssetUse{}).Where("task_id = ? AND committed = ?", taskID, false).Update("committed", true)
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
 		var uses []AssetUse
 		if err := tx.Where("task_id = ?", taskID).Find(&uses).Error; err != nil {
 			return err
 		}
+		// Use the original submission time even if confirmation was delayed.
 		ids := make([]int64, 0, len(uses))
+		var submitted int64
 		for _, use := range uses {
 			ids = append(ids, use.AssetID)
+			submitted = max(submitted, use.CreatedAt)
 		}
-		if len(ids) == 0 {
-			return nil
-		}
-		if err := tx.Model(&AssetUse{}).Where("task_id = ?", taskID).Update("committed", true).Error; err != nil {
-			return err
-		}
-		return tx.Model(&Asset{}).Where("id IN ?", ids).Update("last_inference_at", time.Now().Unix()).Error
+		return tx.Model(&Asset{}).Where("id IN ? AND (last_inference_at IS NULL OR last_inference_at < ?)", ids, submitted).
+			Update("last_inference_at", submitted).Error
 	})
 }
 
@@ -499,15 +504,16 @@ func CommitAssetUses(ctx context.Context, taskID string) error {
 // never committed after the full upstream retention window. Active tasks win
 // over age, so a long-running task cannot lose its source during cleanup.
 func ExpiredAssetUses(ctx context.Context, orphanBefore int64) error {
+	db := protectedAssetDB(ctx)
 	var uses []AssetUse
-	terminalTasks := DB.Model(&Task{}).Select("task_id").Where("status IN ?", []TaskStatus{TaskStatusSuccess, TaskStatusFailure})
-	knownTasks := DB.Model(&Task{}).Select("task_id").Where("task_id IS NOT NULL")
-	if err := protectedAssetDB(ctx).Where("task_id IN (?) OR (created_at < ? AND task_id NOT IN (?))", terminalTasks, orphanBefore, knownTasks).Order("id").Limit(200).Find(&uses).Error; err != nil {
+	terminalTasks := db.Model(&Task{}).Select("task_id").Where("status IN ?", []TaskStatus{TaskStatusSuccess, TaskStatusFailure})
+	knownTasks := db.Model(&Task{}).Select("task_id").Where("task_id IS NOT NULL")
+	if err := db.Where("task_id IN (?) OR (created_at < ? AND task_id NOT IN (?))", terminalTasks, orphanBefore, knownTasks).Order("id").Limit(200).Find(&uses).Error; err != nil {
 		return err
 	}
 	for _, use := range uses {
 		var task Task
-		err := protectedAssetDB(ctx).Where("task_id = ?", use.TaskID).First(&task).Error
+		err := db.Select("status").Where("task_id = ?", use.TaskID).First(&task).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			if use.CreatedAt >= orphanBefore {
 				continue
@@ -516,8 +522,27 @@ func ExpiredAssetUses(ctx context.Context, orphanBefore int64) error {
 			return err
 		} else if task.Status != TaskStatusSuccess && task.Status != TaskStatusFailure {
 			continue
+		} else if !use.Committed {
+			// Immediate results can be terminal before the submitting request
+			// gets to confirm their references.
+			if err := CommitAssetUses(ctx, use.TaskID); err != nil {
+				return err
+			}
 		}
 		if err := ReleaseAssetUses(ctx, use.TaskID); err != nil {
+			return err
+		}
+	}
+
+	// Recover active tasks separately so they cannot crowd terminal or
+	// abandoned references out of the cleanup batch.
+	var pending []string
+	if err := db.Model(&AssetUse{}).Distinct("task_id").Where("committed = ? AND task_id IN (?)", false, knownTasks).
+		Limit(200).Pluck("task_id", &pending).Error; err != nil {
+		return err
+	}
+	for _, taskID := range pending {
+		if err := CommitAssetUses(ctx, taskID); err != nil {
 			return err
 		}
 	}

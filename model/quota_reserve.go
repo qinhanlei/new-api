@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -65,7 +66,8 @@ if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   return -1
 end
 local remain = tonumber(redis.call('HGET', KEYS[1], 'RemainQuota'))
-if remain == nil or remain < tonumber(ARGV[1]) then
+local unlimited = ARGV[4] == '1' and redis.call('HGET', KEYS[1], 'UnlimitedQuota') == 'true'
+if remain == nil or (not unlimited and remain < tonumber(ARGV[1])) then
   return 0
 end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', -tonumber(ARGV[1]))
@@ -275,4 +277,130 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		return false, err
 	}
 	return true, nil
+}
+
+// ReserveRealtimeQuota checks the available balance and reserves both sides
+// of a live response together. A lost COMMIT acknowledgement must not turn
+// into a second debit on disconnect. Redis batch writers keep their queues.
+func ReserveRealtimeQuota(walletID, subscriptionID, delta int, token *SettlementToken) error {
+	if delta <= 0 || delta > common.MaxQuota || (walletID > 0) == (subscriptionID > 0) || token != nil && token.ID <= 0 {
+		return errors.New("invalid realtime reservation")
+	}
+	var unlimited bool
+	// Hydrate before taking any SQL locks. Cache misses inside a transaction
+	// could otherwise need a second connection or load a pre-commit balance.
+	if common.RedisEnabled {
+		if walletID > 0 {
+			if _, err := GetUserCache(walletID); err != nil {
+				return err
+			}
+		}
+		if token != nil {
+			current, err := GetTokenByKey(token.Key, false)
+			if err != nil {
+				return err
+			}
+			unlimited = current.UnlimitedQuota
+		}
+	}
+
+	var err error
+	batch := common.BatchUpdateEnabled && common.RedisEnabled
+	if batch && walletID > 0 {
+		if err := reserveRealtimeCounters(walletID, delta, token, unlimited); err != nil {
+			return err
+		}
+		addNewRecord(BatchUpdateTypeUserQuota, walletID, -delta)
+	} else {
+		err = settlementTransaction(func(tx *gorm.DB) error {
+			if subscriptionID > 0 {
+				if err := postConsumeUserSubscriptionDeltaTx(tx, subscriptionID, int64(delta)); err != nil {
+					return err
+				}
+			} else if err := applyUserQuotaDelta(tx.Where("quota >= ?", delta), walletID, -delta); err != nil {
+				return err
+			}
+			if token != nil && !batch {
+				// A token can change limits during a live connection.
+				tokenDB := tx.Where("(unlimited_quota = ? OR remain_quota >= ?)", true, delta)
+				if err := applyTokenQuotaDelta(tokenDB, token.ID, -delta); err != nil {
+					return err
+				}
+			}
+			if common.RedisEnabled {
+				return reserveRealtimeCounters(walletID, delta, token, unlimited)
+			}
+			return nil
+		})
+	}
+	// A lost subscription COMMIT reply does not undo the confirmed Redis
+	// token debit. Persist that debit once, without retrying the subscription.
+	if batch && token != nil && (err == nil || errors.Is(err, ErrSettlementCommitUnknown)) {
+		addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -delta)
+	}
+	return err
+}
+
+// A lost EVAL reply can trigger both a Redis client retry and a final debit
+// on disconnect. Return the same result for the lifetime of this operation.
+// The receipt shares the counter's slot and outlives the bounded retry.
+func realtimeCounter(script, key string, args ...any) (string, error) {
+	const before = `
+local previous = redis.call('GET', KEYS[2])
+if previous then return previous end
+local function apply()
+`
+	const after = `
+end
+local result = tostring(apply())
+redis.call('SET', KEYS[2], result, 'EX', 60)
+return result`
+	receipt := "realtime:{" + key + "}:" + common.GetUUID()
+	keys := []string{key, receipt}
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		result, err := common.RDB.Eval(ctx, before+script+after, keys, args...).Text()
+		cancel()
+		if err == nil {
+			return result, nil
+		}
+	}
+	// The cache may still be readable after losing both command replies.
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	return common.RDB.Get(ctx, receipt).Result()
+}
+
+// Other writers may have unflushed debits. A miss after hydration must
+// stop the stream rather than bypassing the live balance with a SQL debit.
+func reserveRealtimeCounters(walletID, delta int, token *SettlementToken, unlimited bool) error {
+	var generation string
+	if walletID > 0 {
+		result, err := realtimeCounter(userQuotaReserveScript, getUserCacheKey(walletID),
+			delta, walletID, userCacheSchemaVersion, common.GetUUID(), common.BatchUpdateEnabled)
+		if err != nil {
+			return err
+		}
+		if result == "insufficient" || result == "miss" {
+			return errors.New("insufficient realtime wallet quota")
+		}
+		generation = result
+	}
+	if token == nil {
+		return nil
+	}
+	// Only verified metadata and the current Redis hash can grant unlimited use.
+	result, err := realtimeCounter(tokenQuotaReserveScript, getTokenCacheKey(token.Key),
+		delta, token.ID, common.GetTimestamp(), unlimited)
+	if err == nil && result != "1" {
+		err = errors.New("insufficient realtime token quota")
+	}
+	if err != nil && generation != "" {
+		// Compensate this reservation only while its generation is live.
+		if _, rollback := realtimeCounter(matchQuotaGeneration+userQuotaDeltaScript, getUserCacheKey(walletID),
+			delta, walletID, userCacheSchemaVersion, generation); rollback != nil {
+			common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, rollback))
+		}
+	}
+	return err
 }

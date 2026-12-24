@@ -17,6 +17,31 @@ import (
 // TieredResultWrapper wraps billingexpr.TieredResult for use at the service layer.
 type TieredResultWrapper = billingexpr.TieredResult
 
+// ValidCacheBreakdown checks one response before its counters are merged.
+// A later segment must not make an impossible image/cache overlap look valid.
+func ValidCacheBreakdown(prompt int, input dto.InputTokenDetails) bool {
+	details := input.CachedTokensDetails
+	if details == nil {
+		return true
+	}
+	remaining := input.CachedTokens
+	for _, count := range []*int{details.ImageTokens, details.TextTokens, details.AudioTokens} {
+		if count == nil {
+			continue
+		}
+		if *count < 0 || *count > remaining {
+			return false
+		}
+		remaining -= *count
+	}
+	if details.ImageTokens == nil {
+		return true
+	}
+	images := *details.ImageTokens
+	return images <= input.ImageTokens && input.CachedTokens <= prompt &&
+		input.ImageTokens <= prompt-(input.CachedTokens-images)
+}
+
 // BuildTieredTokenParams constructs billingexpr.TokenParams from a dto.Usage,
 // normalizing P and C so they mean "tokens not separately priced by the
 // expression". Sub-categories (cache, image, audio) are only subtracted
@@ -55,26 +80,8 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	if usedVars["img_cr"] && !isClaudeUsageSemantic {
 		details := usage.PromptTokensDetails.CachedTokensDetails
 		if details != nil && details.ImageTokens != nil {
-			cachedImage := *details.ImageTokens
-			cached := usage.PromptTokensDetails.CachedTokens
-			image := usage.PromptTokensDetails.ImageTokens
-			valid := cachedImage >= 0 && cached >= cachedImage && image >= cachedImage &&
-				cached <= usage.PromptTokens && image <= usage.PromptTokens-(cached-cachedImage)
-			if valid {
-				remaining := cached - cachedImage
-				for _, count := range []*int{details.TextTokens, details.AudioTokens} {
-					if count == nil {
-						continue
-					}
-					if *count < 0 || *count > remaining {
-						valid = false
-						break
-					}
-					remaining -= *count
-				}
-			}
-			if valid {
-				imgCR = float64(cachedImage)
+			if ValidCacheBreakdown(usage.PromptTokens, usage.PromptTokensDetails) {
+				imgCR = float64(*details.ImageTokens)
 				cr -= imgCR
 				img -= imgCR
 			} else {

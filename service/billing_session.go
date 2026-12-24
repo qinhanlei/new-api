@@ -204,6 +204,9 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.relayInfo != nil && s.relayInfo.RealtimeCommitUnknown {
+		return model.ErrSettlementCommitUnknown
+	}
 	if s.relayInfo != nil {
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
@@ -217,12 +220,21 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 		return nil
 	}
 
-	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
-		return err
-	}
-	if err := s.reserveToken(delta); err != nil {
-		s.rollbackFundingReserve(delta)
-		return err
+	if requireAvailableQuota && s.relayInfo != nil && s.relayInfo.RelayFormat == types.RelayFormatOpenAIRealtime && s.relayInfo.PriceData.BillingRate != nil {
+		if err := s.reserveRealtime(delta); err != nil {
+			if errors.Is(err, model.ErrSettlementCommitUnknown) {
+				s.relayInfo.RealtimeCommitUnknown = true
+			}
+			return err
+		}
+	} else {
+		if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
+			return err
+		}
+		if err := s.reserveToken(delta); err != nil {
+			s.rollbackFundingReserve(delta)
+			return err
+		}
 	}
 
 	s.preConsumedQuota += delta
@@ -295,6 +307,24 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	s.syncRelayInfo()
 
 	return nil
+}
+
+// A realtime response has already been delivered. The reservation must
+// share its outcome with settlement, including when a COMMIT reply is lost.
+func (s *BillingSession) reserveRealtime(delta int) error {
+	token := settlementToken(s.relayInfo)
+	switch funding := s.funding.(type) {
+	case *WalletFunding:
+		if err := model.ReserveRealtimeQuota(funding.userId, 0, delta, token); err != nil {
+			return err
+		}
+		funding.consumed += delta
+		return nil
+	case *SubscriptionFunding:
+		return model.ReserveRealtimeQuota(0, funding.subscriptionId, delta, token)
+	default:
+		return errors.New("unsupported realtime funding source")
+	}
 }
 
 func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) error {
