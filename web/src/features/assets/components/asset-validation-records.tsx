@@ -178,7 +178,7 @@ export function AssetValidationRecordsDrawer(props: {
       resetViewGroup()
       setViewedId(record.SessionId)
     },
-    [resetViewGroup]
+    [resetViewGroup, setViewedId]
   )
   return (
     <Sheet

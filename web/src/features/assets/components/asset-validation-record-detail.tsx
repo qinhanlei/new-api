@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -37,7 +38,10 @@ import { formatDateTimeObject } from '@/lib/time'
 import { useAuthStore } from '@/stores/auth-store'
 
 import type { AssetValidationSummary } from '../types'
-import { AssetValidationStatus } from './asset-validation-status'
+import {
+  AssetValidationDeadline,
+  AssetValidationStatus,
+} from './asset-validation-status'
 
 export function AssetValidationRecordTime(props: { value: number }) {
   const { t } = useTranslation()
@@ -109,7 +113,9 @@ export function AssetValidationRecordDetail(props: {
     !record.BindingPending &&
     !record.NeedsReview &&
     ['failed', 'expired'].includes(record.Status)
-  let guidance = t('Open this verification to continue checking its result.')
+  let guidance: ReactNode = t(
+    'Open this verification to continue checking its result.'
+  )
   if (completed) {
     guidance = t('Verification completed. View the associated person group.')
   } else if (record.BindingPending) {
@@ -117,14 +123,18 @@ export function AssetValidationRecordDetail(props: {
       'The verification result is saved. Continue to link the person group.'
     )
   } else if (record.NeedsReview) {
-    guidance =
-      record.ExpiresAt <= Math.floor(Date.now() / 1000)
-        ? t(
-            'The link has expired. The verification result still needs to be checked with the provider.'
-          )
-        : t(
-            'The verification outcome is unknown. Check the record with the provider before starting again.'
-          )
+    guidance = (
+      <AssetValidationDeadline
+        key={record.ExpiresAt}
+        deadline={record.ExpiresAt * 1000}
+        before={t(
+          'The verification outcome is unknown. Check the record with the provider before starting again.'
+        )}
+        after={t(
+          'The link has expired. The verification result still needs to be checked with the provider.'
+        )}
+      />
+    )
   } else if (ended) {
     guidance = t('This verification has ended without a person group.')
   }
