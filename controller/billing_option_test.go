@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -31,7 +32,7 @@ import (
 
 func TestBillingRateManagementAndPersonalPricing(t *testing.T) {
 	database := modelManagementDB(t, "sqlite", "")
-	require.NoError(t, database.AutoMigrate(&model.BillingRateRule{}, &model.Log{}))
+	require.NoError(t, database.AutoMigrate(&model.QuotaData{}, &model.Log{}))
 	root := model.User{Username: "rate-root", AffCode: "rate-root", Password: "fixture", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default"}
 	user := model.User{Username: "rate-user", AffCode: "rate-user", Password: "fixture", Status: common.UserStatusEnabled, Group: "default"}
 	require.NoError(t, database.Create(&root).Error)
@@ -86,18 +87,23 @@ func TestBillingRateManagementAndPersonalPricing(t *testing.T) {
 	require.NoError(t, database.Create(&model.Ability{Group: "default", Model: modelName, ChannelId: channel.Id, Enabled: true}).Error)
 	model.InvalidatePricingCache()
 	t.Cleanup(model.InvalidatePricingCache)
+	public := gin.New()
+	public.GET("/api/pricing", middleware.DisableCache(), GetPricing)
 	for _, tc := range []struct {
 		userID int
 		rate   float64
 		source string
 	}{{user.Id, 0.6, "user"}, {root.Id, 0.8, "model"}, {0, 0.8, "model"}, {user.Id, 0.6, "user"}} {
 		recorder := httptest.NewRecorder()
-		context, _ := gin.CreateTestContext(recorder)
-		context.Request = httptest.NewRequest(http.MethodGet, "/api/pricing?user_id="+strconv.Itoa(user.Id), nil)
-		if tc.userID != 0 {
+		request := httptest.NewRequest(http.MethodGet, "/api/pricing?user_id="+strconv.Itoa(user.Id), nil)
+		if tc.userID == 0 {
+			public.ServeHTTP(recorder, request)
+		} else {
+			context, _ := gin.CreateTestContext(recorder)
+			context.Request = request
 			context.Set("id", tc.userID)
+			GetPricing(context)
 		}
-		GetPricing(context)
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		assert.Equal(t, "private, no-store", recorder.Header().Get("Cache-Control"))
 		var response struct {

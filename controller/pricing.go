@@ -42,6 +42,7 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 }
 
 func GetPricing(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	currentUserID := 0
 	if userID, exists := c.Get("id"); exists {
