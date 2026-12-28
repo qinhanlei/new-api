@@ -128,6 +128,49 @@ func TestBillingRateManagementAndPersonalPricing(t *testing.T) {
 	assert.EqualValues(t, 2, saved.Data.Rules[0].Version)
 }
 
+func TestBillingRateModelCatalog(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			const path = "/api/option/billing_rates?include_models=true"
+			var response struct {
+				Data struct {
+					Models map[string]string        `json:"billing_models"`
+					Rules  []model.BillingRateEntry `json:"rules"`
+				}
+			}
+			recorder := modelManagementRequest(t, GetBillingRates, http.MethodGet, path, nil, &response)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			assert.Equal(t, map[string]string{}, response.Data.Models)
+
+			previousBlacklist := model_setting.GetGlobalSettings().ThinkingModelBlacklist
+			model_setting.GetGlobalSettings().ThinkingModelBlacklist = nil
+			t.Cleanup(func() { model_setting.GetGlobalSettings().ThinkingModelBlacklist = previousBlacklist })
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"deepseek-v4-pro":1}`))
+			require.NoError(t, db.Create(&[]model.Model{
+				{ModelName: "meta-only"}, {ModelName: "deepseek-", NameRule: model.NameRulePrefix},
+			}).Error)
+			require.NoError(t, db.Create(&model.Channel{
+				Name: "private", Key: "fixture", Group: "hidden", Status: common.ChannelStatusManuallyDisabled,
+				Models: "Case,case,deepseek-v4-pro-max,deepseek-v4-pro," + strings.Repeat("x", 513),
+			}).Error)
+			recorder = modelManagementRequest(t, GetBillingRates, http.MethodGet, path, nil, &response)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			assert.Equal(t, map[string]string{
+				"meta-only": "meta-only", "Case": "Case", "case": "case",
+				"deepseek-v4-pro-max": "deepseek-v4-pro", "deepseek-v4-pro": "deepseek-v4-pro",
+			}, response.Data.Models)
+			assert.Empty(t, response.Data.Rules)
+			var count int64
+			require.NoError(t, db.Model(&model.BillingRateRule{}).Count(&count).Error)
+			assert.Zero(t, count)
+		})
+	}
+}
+
 func TestBillingRateModelSelectionDoesNotDependOnPublicPricing(t *testing.T) {
 	database := modelManagementDB(t, "sqlite", "")
 	require.NoError(t, database.AutoMigrate(&model.Log{}))
@@ -184,6 +227,13 @@ func TestBillingRateModelSelectionDoesNotDependOnPublicPricing(t *testing.T) {
 		return recorder
 	}
 	for _, path := range []string{"/api/option/billing_rates", fmt.Sprintf("/api/user/%d/billing_rates", user.Id)} {
+		query := "include_models=true"
+		if path == "/api/option/billing_rates" {
+			query += "&model_name=" + alias
+		}
+		response := request(http.MethodGet, path, query, "")
+		require.Equal(t, http.StatusOK, response.Code)
+		assert.NotContains(t, response.Body.String(), `"billing_models"`)
 		for _, method := range []string{http.MethodGet, http.MethodPatch} {
 			response := request(method, path, "model_name="+alias, `{"changes":[{"model_name":"deepseek-v4-pro","rate":"0.6","expected_version":0}]}`)
 			require.Equal(t, http.StatusOK, response.Code, response.Body.String())

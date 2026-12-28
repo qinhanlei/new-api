@@ -33,6 +33,7 @@ export type BillingRateRule = {
 
 export type BillingRateConfig = {
   billing_model_name?: string
+  billing_models?: Record<string, string>
   rules: BillingRateRule[]
   global_rules?: BillingRateRule[]
 }

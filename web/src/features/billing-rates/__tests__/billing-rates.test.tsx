@@ -553,3 +553,216 @@ it('keeps separate server billing identities when multiple model editors are ope
     await screen.findByRole('textbox', { name: 'Rate for billing-second' })
   ).toBeInTheDocument()
 })
+
+function renderGlobalRates(config: {
+  billing_models: Record<string, string>
+  rules: { model_name: string; rate: string | null; version: number }[]
+}) {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/option/billing_rates') {
+      return { data: { success: true, data: config } }
+    }
+    if (url === '/api/pricing') {
+      return { data: { success: true, data: [model], vendors: [] } }
+    }
+    return { data: { success: true, data: {} } }
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <BillingRatesEditor />
+    </QueryClientProvider>
+  )
+  return { user: userEvent.setup(), get }
+}
+
+it('lists inherited billing models once, preserves exact rules and finds aliases outside public pricing', async () => {
+  const longName = `provider/${'long-model-name-'.repeat(8)}`
+  const { user, get } = renderGlobalRates({
+    billing_models: { alias: longName, [longName]: longName, legacy: longName },
+    rules: [
+      { model_name: 'legacy', rate: '0', version: 1 },
+      { model_name: 'retired', rate: null, version: 5 },
+    ],
+  })
+  const name = await screen.findByText(longName)
+  expect(name.closest('td')).toHaveClass('whitespace-normal', 'break-all')
+  // The shared tbody fixes rows at 60px. Stacked mobile cells need auto height.
+  expect(screen.getByRole('table', { name: 'Billing rates' })).toHaveClass(
+    'max-sm:[&_tbody>tr]:h-auto'
+  )
+  expect(get).toHaveBeenCalledWith(
+    '/api/option/billing_rates',
+    expect.objectContaining({ params: { include_models: true } })
+  )
+  expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+  expect(screen.getByLabelText('Rate for legacy')).toHaveValue('0')
+  expect(screen.queryByLabelText('Rate for retired')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Rate for model-a')).not.toBeInTheDocument()
+  expect(
+    screen.getByRole('textbox', {
+      name: /^Rate for provider.*long-model-name-$/,
+    })
+  ).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Save rates' })).toBeDisabled()
+  await user.type(
+    screen.getByRole('textbox', { name: 'Search models' }),
+    'ALIAS'
+  )
+  expect(screen.getByText(longName)).toBeVisible()
+  expect(screen.queryByLabelText('Rate for legacy')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: /^Configured/ }))
+  expect(screen.getByText('No matching models')).toBeVisible()
+  await user.clear(screen.getByRole('textbox', { name: 'Search models' }))
+  expect(screen.getByLabelText('Rate for legacy')).toBeVisible()
+  expect(screen.queryByText(longName)).not.toBeInTheDocument()
+})
+
+it('preserves changes across pages, submits only edited names with versions and keeps the catalog after saving', async () => {
+  const names = Array.from({ length: 21 }, (_, i) => `model-${100 + i}`)
+  const config = {
+    billing_models: Object.fromEntries(names.map((name) => [name, name])),
+    rules: [{ model_name: 'model-100', rate: null, version: 7 }],
+  }
+  const { user } = renderGlobalRates(config)
+  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        rules: [
+          { model_name: 'model-100', rate: '0', version: 8 },
+          { model_name: 'model-120', rate: '1', version: 1 },
+        ],
+      },
+    },
+  })
+  await user.type(await screen.findByLabelText('Rate for model-100'), '0')
+  expect(screen.queryByLabelText('Rate for model-120')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Go to next page' }))
+  await user.click(
+    screen.getByRole('checkbox', { name: 'Select all visible models' })
+  )
+  await user.click(screen.getByRole('button', { name: 'Go to previous page' }))
+  expect(screen.getByLabelText('Rate for model-100')).toHaveValue('0')
+  await user.type(
+    screen.getByRole('textbox', { name: 'Rate for 1 selected models' }),
+    '1'
+  )
+  await user.click(screen.getByRole('button', { name: 'Apply' }))
+  await user.click(screen.getByRole('button', { name: 'Save rates' }))
+  const dialog = within(screen.getByRole('alertdialog'))
+  expect(dialog.getByText('model-120')).toBeVisible()
+  await user.click(dialog.getByRole('button', { name: 'Save rates' }))
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  expect(patch).toHaveBeenCalledWith(
+    '/api/option/billing_rates',
+    {
+      changes: [
+        { model_name: 'model-100', rate: '0', expected_version: 7 },
+        { model_name: 'model-120', rate: '1', expected_version: 0 },
+      ],
+    },
+    { params: undefined }
+  )
+  expect(screen.getByLabelText('Rate for model-101')).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Save rates' })).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: /^Configured/ }))
+  expect(screen.getByLabelText('Rate for model-120')).toHaveValue('1')
+})
+
+it('locates known aliases instead of duplicating them and discards a custom rate draft', async () => {
+  const { user } = renderGlobalRates({
+    billing_models: { alias: 'known' },
+    rules: [],
+  })
+  const open = await screen.findByRole('button', { name: 'Add custom model' })
+  await user.click(open)
+  await user.type(
+    screen.getByRole('textbox', { name: 'Billing model' }),
+    ' alias '
+  )
+  await user.click(screen.getByRole('button', { name: 'View' }))
+  expect(screen.getByLabelText('Rate for known')).toHaveFocus()
+  expect(screen.queryByLabelText('Rate for alias')).not.toBeInTheDocument()
+  await user.click(open)
+  await user.type(
+    screen.getByRole('textbox', { name: 'Billing model' }),
+    'custom{Enter}'
+  )
+  const input = screen.getByLabelText('Rate for custom')
+  expect(input).toHaveFocus()
+  await user.type(input, '0.5')
+  await user.click(screen.getByRole('button', { name: 'Discard changes' }))
+  expect(screen.queryByLabelText('Rate for custom')).not.toBeInTheDocument()
+  expect(screen.getByLabelText('Rate for known')).toHaveValue('')
+})
+
+it('keeps a draft in the inherited filter and locates an invalid rate hidden by search', async () => {
+  const { user } = renderGlobalRates({
+    billing_models: { first: 'first', 'model-a': 'model-a' },
+    rules: [],
+  })
+  await user.click(
+    await screen.findByRole('button', { name: /^Not configured/ })
+  )
+  const input = screen.getByLabelText('Rate for model-a')
+  await user.type(input, '101')
+  expect(input).toHaveAttribute('aria-invalid', 'true')
+  expect(
+    screen.queryByText('Uses the existing group rate')
+  ).not.toBeInTheDocument()
+  await user.type(
+    screen.getByRole('textbox', { name: 'Search models' }),
+    'first'
+  )
+  expect(screen.queryByLabelText('Rate for model-a')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Save rates' })).toBeDisabled()
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent('model-a')
+  await user.click(within(alert).getByRole('button', { name: 'View' }))
+  const restored = screen.getByLabelText('Rate for model-a')
+  expect(restored).toHaveFocus()
+  await user.clear(restored)
+  await user.type(restored, '1')
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Save rates' })).toBeEnabled()
+})
+
+it('retains a rejected global draft until reload replaces the model catalog and rules', async () => {
+  const { user, get } = renderGlobalRates({
+    billing_models: { old: 'old' },
+    rules: [],
+  })
+  vi.spyOn(api, 'patch').mockResolvedValue({
+    data: { success: false, message: 'Version conflict' },
+  })
+  const input = await screen.findByLabelText('Rate for old')
+  await user.type(input, '0.5')
+  await user.click(screen.getByRole('button', { name: 'Save rates' }))
+  const dialog = within(screen.getByRole('alertdialog'))
+  await user.click(dialog.getByRole('button', { name: 'Save rates' }))
+  expect(await dialog.findByRole('alert')).toHaveTextContent('Version conflict')
+  await user.click(dialog.getByRole('button', { name: 'Cancel' }))
+  expect(input).toHaveValue('0.5')
+  get.mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        billing_models: { fresh: 'fresh' },
+        rules: [{ model_name: 'external', rate: '0', version: 1 }],
+      },
+    },
+  })
+  await user.click(
+    screen.getByRole('button', { name: 'Reload and discard changes' })
+  )
+  expect(await screen.findByLabelText('Rate for fresh')).toHaveValue('')
+  expect(screen.getByLabelText('Rate for external')).toHaveValue('0')
+  expect(screen.queryByLabelText('Rate for old')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Save rates' })).toBeDisabled()
+})

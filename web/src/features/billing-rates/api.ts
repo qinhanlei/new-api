@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { t } from 'i18next'
 import { useEffect } from 'react'
 
 import { api } from '@/lib/api'
@@ -36,6 +37,7 @@ export function useBillingRates(userId = 0, modelName?: string) {
     ? `/api/user/${userId}/billing_rates`
     : '/api/option/billing_rates'
   const params = modelName ? { model_name: modelName } : undefined
+  const includeModels = !userId && !modelName
   const queryKey = ['billing-rates', viewerId, userId, modelName ?? null]
   useEffect(() => {
     client.removeQueries({
@@ -49,9 +51,13 @@ export function useBillingRates(userId = 0, modelName?: string) {
       const response = await api.get(path, {
         signal,
         disableDuplicate: true,
-        params,
+        params: includeModels ? { include_models: true } : params,
       })
-      return requireServerSuccess(response.data).data
+      const data: BillingRateConfig = requireServerSuccess(response.data).data
+      if (includeModels && !data.billing_models) {
+        throw new Error(t('Unable to load billing rates'))
+      }
+      return data
     },
     enabled: canEdit,
     gcTime: 0,
@@ -62,7 +68,12 @@ export function useBillingRates(userId = 0, modelName?: string) {
       changes: BillingRateChange[]
     ): Promise<BillingRateConfig> => {
       const response = await api.patch(path, { changes }, { params })
-      return requireServerSuccess(response.data).data
+      const data: BillingRateConfig = requireServerSuccess(response.data).data
+      // PATCH returns the rule snapshot only. Keep the catalog until the next GET.
+      if (includeModels) {
+        return { ...data, billing_models: query.data?.billing_models }
+      }
+      return data
     },
     onSuccess: async (data) => {
       client.setQueryData(queryKey, data)

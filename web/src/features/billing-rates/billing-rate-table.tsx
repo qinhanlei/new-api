@@ -31,7 +31,7 @@ import type { PricingModel } from '@/features/pricing/types'
 import { billingRateInputSchema, type BillingRatesFormValues } from './rates'
 import type { BillingRateRule } from './types'
 
-export function BillingRateTable(props: {
+export type BillingRateTableProps = {
   rows: { id: string; model_name: string; index: number }[]
   form: UseFormReturn<BillingRatesFormValues>
   singleModel: boolean
@@ -41,14 +41,24 @@ export function BillingRateTable(props: {
   setSelection: Dispatch<SetStateAction<Set<string>>>
   globalRules: Map<string, BillingRateRule>
   models: Map<string, PricingModel>
-}) {
+}
+
+export function BillingRateTable(props: BillingRateTableProps) {
+  const globalList = !props.singleModel && !props.userSpecific
   const { t } = useTranslation()
   return (
     <StaticDataTable
       data={props.rows}
       getRowKey={(row) => row.id}
       tableProps={{ 'aria-label': t('Billing rates') }}
-      emptyContent={t('Add a model to set its rate')}
+      emptyContent={
+        globalList ? t('No matching models') : t('Add a model to set its rate')
+      }
+      tableClassName={
+        globalList
+          ? 'max-sm:[&_tr]:grid max-sm:[&_td]:min-w-0 max-sm:[&_tbody>tr]:h-auto max-sm:[&_tr]:grid-cols-[2.25rem_minmax(0,1fr)_8rem] max-sm:[&_th]:flex max-sm:[&_th]:items-center max-sm:[&_th:last-child]:sr-only max-sm:[&_td:last-child]:col-span-full max-sm:[&_td:last-child]:whitespace-normal'
+          : undefined
+      }
       columns={[
         ...(!props.singleModel
           ? [
@@ -114,52 +124,54 @@ export function BillingRateTable(props: {
         {
           id: 'rate',
           header: t('Rate'),
-          cellClassName: 'min-w-36 align-top',
-          cell: (row) => (
-            <Field
-              data-invalid={Boolean(
-                props.form.formState.errors.entries?.[row.index]?.rate
-              )}
-            >
-              <Input
-                aria-label={t('Rate for {{model}}', {
-                  model: row.model_name,
-                })}
-                inputMode='decimal'
-                className='w-28'
-                placeholder={t('Inherit')}
-                disabled={props.disabled}
-                aria-invalid={Boolean(
-                  props.form.formState.errors.entries?.[row.index]?.rate
-                )}
-                {...props.form.register(`entries.${row.index}.rate`)}
-              />
-              {props.form.formState.errors.entries?.[row.index]?.rate && (
-                <FieldDescription className='text-destructive max-w-44 whitespace-normal'>
-                  {t(
-                    'Enter a rate from 0 to 100 with up to six decimal places, or leave blank to inherit.'
-                  )}
-                </FieldDescription>
-              )}
-              <Button
-                type='button'
-                size='sm'
-                variant='ghost'
-                disabled={
-                  props.disabled ||
-                  props.form.watch(`entries.${row.index}`)?.rate === ''
-                }
-                onClick={() =>
-                  props.form.setValue(`entries.${row.index}.rate`, '', {
-                    shouldDirty: true,
-                    shouldValidate: true,
-                  })
-                }
+          cellClassName: globalList ? 'w-36 align-top' : 'min-w-36 align-top',
+          cell: (row) => {
+            const rate = props.form.watch(`entries.${row.index}.rate`) ?? ''
+            const invalid = globalList
+              ? !billingRateInputSchema.safeParse(rate).success
+              : Boolean(props.form.formState.errors.entries?.[row.index]?.rate)
+            return (
+              <Field
+                data-invalid={invalid}
+                className={globalList ? 'max-w-32 gap-1' : undefined}
               >
-                {t('Inherit')}
-              </Button>
-            </Field>
-          ),
+                <Input
+                  aria-label={t('Rate for {{model}}', {
+                    model: row.model_name,
+                  })}
+                  inputMode='decimal'
+                  className={globalList ? 'max-w-32 scroll-mb-16' : 'w-28'}
+                  placeholder={t('Inherit')}
+                  disabled={props.disabled}
+                  aria-invalid={invalid}
+                  {...props.form.register(`entries.${row.index}.rate`)}
+                />
+                {invalid && (
+                  <FieldDescription className='text-destructive max-w-44 whitespace-normal'>
+                    {t(
+                      'Enter a rate from 0 to 100 with up to six decimal places, or leave blank to inherit.'
+                    )}
+                  </FieldDescription>
+                )}
+                {(!globalList || rate !== '') && (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    disabled={props.disabled || rate === ''}
+                    onClick={() =>
+                      props.form.setValue(`entries.${row.index}.rate`, '', {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      })
+                    }
+                  >
+                    {t('Inherit')}
+                  </Button>
+                )}
+              </Field>
+            )
+          },
         },
         {
           id: 'preview',
@@ -167,14 +179,18 @@ export function BillingRateTable(props: {
           cellClassName: 'min-w-48 align-top',
           cell: (row) => {
             const model = props.models.get(row.model_name)
-            if (!model) {
+            const value = props.form.watch(`entries.${row.index}.rate`) ?? ''
+            const raw = globalList ? value.trim() : value
+            if (
+              !model ||
+              (globalList && !billingRateInputSchema.safeParse(raw).success)
+            ) {
               return (
                 <span className='text-muted-foreground text-xs'>
                   {t('Price preview unavailable')}
                 </span>
               )
             }
-            const raw = props.form.watch(`entries.${row.index}`)?.rate ?? ''
             const rate =
               raw.trim() === '' && props.userSpecific
                 ? props.globalRules.get(row.model_name)?.rate
@@ -187,6 +203,14 @@ export function BillingRateTable(props: {
             }
             return (
               <div className='space-y-2'>
+                {globalList && rate !== '' && (
+                  <p
+                    className='text-muted-foreground sm:hidden'
+                    data-table-text='secondary'
+                  >
+                    {t('Base price → Rate price')}
+                  </p>
+                )}
                 <ModelPriceCell
                   model={base}
                   options={{ tokenUnit: 'M' }}

@@ -32,13 +32,16 @@ import { Input } from '@/components/ui/input'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import type { PricingModel } from '@/features/pricing/types'
 import { handleServerError } from '@/lib/handle-server-error'
+import { cn } from '@/lib/utils'
 
 import { useBillingRates } from './api'
 import { BillingRateTable } from './billing-rate-table'
+import { GlobalRateList } from './global-rate-list'
 import {
   billingRateChanges,
   billingRateInputSchema,
   billingRatesFormSchema,
+  globalRateEntries,
   type BillingRatesFormValues,
 } from './rates'
 import type { BillingRateConfig, BillingRateChange } from './types'
@@ -110,31 +113,39 @@ function RateForm(props: {
     BillingRateChange[] | null
   >(null)
   const [filter, setFilter] = useState('')
-  const models = useMemo(
-    () =>
-      new Map(
-        props.models.map((model) => [
-          model.billing_model_name ?? model.model_name,
-          model,
-        ])
-      ),
-    [props.models]
-  )
-  const initialEntries = props.config.rules
-    .filter((rule) =>
-      props.modelName ? rule.model_name === props.modelName : rule.rate !== null
-    )
-    .map((rule) => ({ model_name: rule.model_name, rate: rule.rate ?? '' }))
-  if (props.modelName && !initialEntries.length) {
-    initialEntries.push({ model_name: props.modelName, rate: '' })
-  }
+  const globalList = !props.userId && !props.modelName
+  const models = useMemo(() => {
+    const prices = new Map<string, PricingModel>()
+    for (const model of props.models) {
+      const name = model.billing_model_name ?? model.model_name
+      // An alias can have a different public price from the billing model.
+      if (!globalList || name === model.model_name) prices.set(name, model)
+    }
+    return prices
+  }, [globalList, props.models])
+  const initialEntries = useMemo(() => {
+    if (globalList) return globalRateEntries(snapshot)
+    const entries = snapshot.rules
+      .filter((rule) =>
+        props.modelName
+          ? rule.model_name === props.modelName
+          : rule.rate !== null
+      )
+      .map((rule) => ({ model_name: rule.model_name, rate: rule.rate ?? '' }))
+    if (props.modelName && !entries.length) {
+      entries.push({ model_name: props.modelName, rate: '' })
+    }
+    return entries
+  }, [globalList, snapshot, props.modelName])
   const form = useForm<BillingRatesFormValues>({
     resolver: zodResolver(billingRatesFormSchema),
     defaultValues: { entries: initialEntries },
   })
   const fieldArray = useFieldArray({ control: form.control, name: 'entries' })
   const entries = useWatch({ control: form.control, name: 'entries' })
-  const valid = billingRatesFormSchema.safeParse({ entries }).success
+  const validation = billingRatesFormSchema.safeParse({ entries })
+  const valid = validation.success
+  const invalidIndex = validation.error?.issues[0]?.path[1]
   const changes = valid
     ? billingRateChanges(
         snapshot.rules,
@@ -161,31 +172,106 @@ function RateForm(props: {
   const globalRules = new Map(
     (snapshot.global_rules ?? []).map((rule) => [rule.model_name, rule])
   )
-  const displayedRows = fieldArray.fields.flatMap((field, index) =>
-    field.model_name.toLowerCase().includes(filter.toLowerCase())
-      ? [{ ...field, index }]
-      : []
-  )
+  const tableProps = {
+    form,
+    singleModel: Boolean(props.modelName),
+    userSpecific: Boolean(props.userId),
+    disabled: pending,
+    selection,
+    setSelection,
+    globalRules,
+    models,
+  }
+  const resetRates = (data: BillingRateConfig) => {
+    setSnapshot(data)
+    if (globalList) {
+      form.reset({ entries: globalRateEntries(data) })
+      setSelection(new Set())
+      setBatchRate('')
+      return
+    }
+    const saved = new Map(
+      data.rules.map((rule) => [rule.model_name, rule.rate ?? ''])
+    )
+    form.reset({
+      entries: entries.map((entry) => ({
+        ...entry,
+        rate: saved.get(entry.model_name) ?? '',
+      })),
+    })
+  }
   const persist = async () => {
     if (!pendingChanges) return
     try {
       const data = await props.save.mutateAsync(pendingChanges)
-      setSnapshot(data)
-      const saved = new Map(
-        data.rules.map((rule) => [rule.model_name, rule.rate ?? ''])
-      )
-      form.reset({
-        entries: entries.map((entry) => ({
-          ...entry,
-          rate: saved.get(entry.model_name) ?? '',
-        })),
-      })
+      resetRates(data)
       setPendingChanges(null)
       toast.success(t('Billing rates saved'))
     } catch (error) {
       handleServerError(error)
     }
   }
+
+  const applyRate = (rate: string) => {
+    entries.forEach((entry, index) => {
+      if (selection.has(entry.model_name)) {
+        form.setValue(`entries.${index}.rate`, rate, {
+          shouldDirty: true,
+          shouldValidate: !globalList,
+        })
+      }
+    })
+  }
+  const batchActions = selection.size > 0 && (
+    <FieldGroup className='gap-2'>
+      <Field>
+        <FieldLabel htmlFor='billing-batch-rate'>
+          {t('Rate for {{count}} selected models', {
+            count: selection.size,
+          })}
+        </FieldLabel>
+        <div className='flex flex-wrap gap-2'>
+          <Input
+            id='billing-batch-rate'
+            className='w-32'
+            inputMode='decimal'
+            value={batchRate}
+            onChange={(event) => setBatchRate(event.target.value)}
+            placeholder={t('Inherit')}
+          />
+          <Button
+            type='button'
+            variant='outline'
+            disabled={
+              !billingRateInputSchema.safeParse(batchRate).success ||
+              props.save.isPending
+            }
+            onClick={() => applyRate(batchRate)}
+          >
+            {t('Apply')}
+          </Button>
+          <Button
+            type='button'
+            variant='ghost'
+            disabled={props.save.isPending}
+            onClick={() => applyRate('')}
+          >
+            {t('Restore inheritance')}
+          </Button>
+          {globalList && (
+            <Button
+              type='button'
+              variant='ghost'
+              disabled={pending}
+              onClick={() => setSelection(new Set())}
+            >
+              {t('Clear selection')}
+            </Button>
+          )}
+        </div>
+      </Field>
+    </FieldGroup>
+  )
 
   return (
     <section
@@ -199,7 +285,7 @@ function RateForm(props: {
             : 'Model rates replace group rates. User overrides take priority. Blank inherits; 0 is free; 1 uses the base price.'
         )}
       </p>
-      {!props.modelName && (
+      {props.userId && !props.modelName ? (
         <FieldGroup className='gap-3'>
           <Field>
             <FieldLabel htmlFor='billing-rate-model'>
@@ -254,76 +340,32 @@ function RateForm(props: {
             </Field>
           )}
         </FieldGroup>
+      ) : null}
+      {globalList ? (
+        <GlobalRateList
+          config={snapshot}
+          fields={fieldArray.fields}
+          append={fieldArray.append}
+          tableProps={tableProps}
+          invalidIndex={
+            typeof invalidIndex === 'number' ? invalidIndex : undefined
+          }
+        >
+          {batchActions}
+        </GlobalRateList>
+      ) : (
+        <>
+          {batchActions}
+          <BillingRateTable
+            {...tableProps}
+            rows={fieldArray.fields.flatMap((field, index) =>
+              field.model_name.toLowerCase().includes(filter.toLowerCase())
+                ? [{ ...field, index }]
+                : []
+            )}
+          />
+        </>
       )}
-      {selection.size > 0 && (
-        <FieldGroup className='gap-2'>
-          <Field>
-            <FieldLabel htmlFor='billing-batch-rate'>
-              {t('Rate for {{count}} selected models', {
-                count: selection.size,
-              })}
-            </FieldLabel>
-            <div className='flex flex-wrap gap-2'>
-              <Input
-                id='billing-batch-rate'
-                className='w-32'
-                inputMode='decimal'
-                value={batchRate}
-                onChange={(event) => setBatchRate(event.target.value)}
-                placeholder={t('Inherit')}
-              />
-              <Button
-                type='button'
-                variant='outline'
-                disabled={
-                  !billingRateInputSchema.safeParse(batchRate).success ||
-                  props.save.isPending
-                }
-                onClick={() =>
-                  entries.forEach((entry, index) => {
-                    if (selection.has(entry.model_name)) {
-                      form.setValue(`entries.${index}.rate`, batchRate, {
-                        shouldDirty: true,
-                        shouldValidate: true,
-                      })
-                    }
-                  })
-                }
-              >
-                {t('Apply')}
-              </Button>
-              <Button
-                type='button'
-                variant='ghost'
-                disabled={props.save.isPending}
-                onClick={() =>
-                  entries.forEach((entry, index) => {
-                    if (selection.has(entry.model_name)) {
-                      form.setValue(`entries.${index}.rate`, '', {
-                        shouldDirty: true,
-                        shouldValidate: true,
-                      })
-                    }
-                  })
-                }
-              >
-                {t('Restore inheritance')}
-              </Button>
-            </div>
-          </Field>
-        </FieldGroup>
-      )}
-      <BillingRateTable
-        rows={displayedRows}
-        form={form}
-        singleModel={Boolean(props.modelName)}
-        userSpecific={Boolean(props.userId)}
-        disabled={props.save.isPending}
-        selection={selection}
-        setSelection={setSelection}
-        globalRules={globalRules}
-        models={models}
-      />
       {props.save.isError && (
         <div className='space-y-2'>
           <p role='alert' className='text-destructive text-sm'>
@@ -336,16 +378,7 @@ function RateForm(props: {
               try {
                 const data = await props.reload()
                 if (!data) return
-                setSnapshot(data)
-                form.reset({
-                  entries: entries.map((entry) => ({
-                    ...entry,
-                    rate:
-                      data.rules.find(
-                        (rule) => rule.model_name === entry.model_name
-                      )?.rate ?? '',
-                  })),
-                })
+                resetRates(data)
                 setPendingChanges(null)
                 props.save.reset()
               } catch (error) {
@@ -362,22 +395,20 @@ function RateForm(props: {
           {t('Select between 1 and 200 billing rate changes')}
         </p>
       )}
-      <div className='flex flex-wrap items-center justify-end gap-2'>
+      <div
+        className={cn(
+          'flex flex-wrap items-center justify-end gap-2',
+          globalList &&
+            'bg-background sticky -bottom-4 z-10 border-t py-2 sm:-bottom-5'
+        )}
+      >
         {dirty && (
           <Button
             type='button'
             variant='ghost'
             disabled={props.save.isPending}
             onClick={() => {
-              form.reset({
-                entries: entries.map((entry) => ({
-                  ...entry,
-                  rate:
-                    snapshot.rules.find(
-                      (rule) => rule.model_name === entry.model_name
-                    )?.rate ?? '',
-                })),
-              })
+              resetRates(snapshot)
               props.save.reset()
             }}
           >
@@ -386,7 +417,12 @@ function RateForm(props: {
         )}
         <Button
           type='button'
-          disabled={!dirty || tooManyChanges || props.save.isPending}
+          disabled={
+            !dirty ||
+            (globalList && !valid) ||
+            tooManyChanges ||
+            props.save.isPending
+          }
           onClick={form.handleSubmit(() => setPendingChanges(changes))}
         >
           {t('Save rates')}

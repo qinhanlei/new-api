@@ -18,7 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
-import type { BillingRateRule, BillingRateSource } from './types'
+import type {
+  BillingRateConfig,
+  BillingRateRule,
+  BillingRateSource,
+} from './types'
 
 export const billingRateInputSchema = z
   .string()
@@ -46,6 +50,21 @@ export function billingRateSourceKey(source: BillingRateSource): string {
 export function normalizeBillingRate(value: string): string | null {
   const parsed = billingRateInputSchema.parse(value)
   return parsed === '' ? null : String(Number(parsed))
+}
+
+export function globalRateEntries(config: BillingRateConfig) {
+  const rates = new Map<string, string>()
+  for (const name of Object.values(config.billing_models ?? {})) {
+    rates.set(name, '')
+  }
+  // Stored rules use exact names, even when a former alias now bills elsewhere.
+  for (const rule of config.rules) {
+    if (rule.rate !== null) rates.set(rule.model_name, rule.rate)
+  }
+  return [...rates.keys()].sort().map((model_name) => ({
+    model_name,
+    rate: rates.get(model_name) ?? '',
+  }))
 }
 
 export function billingRateChanges(

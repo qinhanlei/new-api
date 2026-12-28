@@ -61,6 +61,18 @@ func GetBillingRates(c *gin.Context) {
 		}
 		return
 	}
+	if owner == 0 && billingModelName == "" && c.Query("include_models") == "true" {
+		models, err := model.GetBillingRateModels()
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Unable to load billing rates"))
+			return
+		}
+		common.ApiSuccess(c, struct {
+			*model.BillingRateRuleList
+			BillingModels map[string]string `json:"billing_models"`
+		}{rules, models})
+		return
+	}
 	rules.BillingModelName = billingModelName
 	common.ApiSuccess(c, rules)
 }

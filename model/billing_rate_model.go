@@ -22,6 +22,33 @@ func HasPriceOrRatioEntry(name string) bool {
 	return billing_setting.GetBillingMode(formatted) == billing_setting.BillingModeTieredExpr
 }
 
+// GetBillingRateModels maps concrete names to billing identities, including
+// models outside the administrator's public pricing groups.
+func GetBillingRateModels() (map[string]string, error) {
+	configured, err := GetConfiguredModelChannels()
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	if err := DB.Model(&Model{}).Where("name_rule = ?", NameRuleExact).Pluck("model_name", &names).Error; err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		configured[name] = nil
+	}
+	models := make(map[string]string, len(configured))
+	for name := range configured {
+		if ValidateBillingRateModelName(name) != nil {
+			continue
+		}
+		billingName := ResolveBillingModelName(name)
+		if ValidateBillingRateModelName(billingName) == nil {
+			models[name] = billingName
+		}
+	}
+	return models, nil
+}
+
 func ResolveBillingModelName(origin string) string {
 	var candidates []string
 	if !reasoning.ParseModelModifiers(origin).HasModifiers() {
