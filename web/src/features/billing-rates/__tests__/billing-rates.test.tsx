@@ -151,7 +151,7 @@ it('keeps a rejected rate draft and saves an explicit free rate after confirmati
       }
     }
     if (config.url === '/api/option/billing_rates') {
-      if (config.method === 'patch') {
+      if (config.method === 'post') {
         const body = JSON.parse(config.data)
         changes.push(body)
         if (reject) {
@@ -307,7 +307,7 @@ it('applies a batch rate only to selected models and restores inheritance withou
     }
     return { data: { success: true, data: {} } }
   })
-  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
     data: {
       success: true,
       data: {
@@ -347,7 +347,7 @@ it('applies a batch rate only to selected models and restores inheritance withou
     })
   )
   await waitFor(() =>
-    expect(patch).toHaveBeenCalledWith(
+    expect(post).toHaveBeenCalledWith(
       '/api/user/42/billing_rates',
       { changes: [{ model_name: 'model-b', rate: null, expected_version: 2 }] },
       { params: undefined }
@@ -424,7 +424,7 @@ it.each([
       }
       return { data: { success: true, data: {} } }
     })
-    const patch = vi.spyOn(api, 'patch').mockImplementation(async () => {
+    const post = vi.spyOn(api, 'post').mockImplementation(async () => {
       config = {
         ...config,
         rules: [
@@ -459,7 +459,7 @@ it.each([
       })
     )
     await waitFor(() =>
-      expect(patch).toHaveBeenCalledWith(
+      expect(post).toHaveBeenCalledWith(
         path,
         {
           changes: [
@@ -499,7 +499,7 @@ it('blocks saving until retry resolves the server billing identity, even when pu
     }
     return { data: { success: true, data: {} } }
   })
-  const patch = vi.spyOn(api, 'patch')
+  const post = vi.spyOn(api, 'post')
   render(
     <QueryClientProvider client={client}>
       <BillingRatesEditor modelName='model-a' />
@@ -512,7 +512,7 @@ it('blocks saving until retry resolves the server billing identity, even when pu
     screen.queryByRole('button', { name: 'Save rates' })
   ).not.toBeInTheDocument()
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
-  expect(patch).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
   resolved = true
   await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }))
   expect(
@@ -628,7 +628,7 @@ it('preserves changes across pages, submits only edited names with versions and 
     rules: [{ model_name: 'model-100', rate: null, version: 7 }],
   }
   const { user } = renderGlobalRates(config)
-  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
     data: {
       success: true,
       data: {
@@ -659,7 +659,7 @@ it('preserves changes across pages, submits only edited names with versions and 
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
-  expect(patch).toHaveBeenCalledWith(
+  expect(post).toHaveBeenCalledWith(
     '/api/option/billing_rates',
     {
       changes: [
@@ -738,7 +738,7 @@ it('retains a rejected global draft until reload replaces the model catalog and 
     billing_models: { old: 'old' },
     rules: [],
   })
-  vi.spyOn(api, 'patch').mockResolvedValue({
+  vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: false, message: 'Version conflict' },
   })
   const input = await screen.findByLabelText('Rate for old')

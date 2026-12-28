@@ -49,6 +49,7 @@ export type BillingUsageExample = {
 }
 
 export type BillingPluginVariant = {
+  enable_groups?: string[]
   plugin_key: string
   plugin_name: string
   icon?: string
@@ -62,8 +63,11 @@ export type PricingModel = {
   billing_model_name?: string
   effective_rates?: Record<string, BillingRateSnapshot>
   billing_plugin_variants?: BillingPluginVariant[]
+  billing_plugin_usage_schemas?: Record<string, BillingUsageSchema>
   // Requests outside the plugin variants still pay the model-level price.
   ordinary_pricing?: boolean
+  ordinary_pricing_groups?: string[]
+  price_unavailable?: boolean
   id: number
   model_name: string
   description?: string

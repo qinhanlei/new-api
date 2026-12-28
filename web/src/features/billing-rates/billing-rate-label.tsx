@@ -52,7 +52,7 @@ export function ModelRateLabel(props: {
   selectedGroup?: string
 }) {
   const rate = props.model.effective_rates
-  if (!rate) return null
+  if (!rate || props.model.price_unavailable) return null
   let selected = props.selectedGroup ? rate[props.selectedGroup] : undefined
   if (!selected) {
     for (const group of props.model.enable_groups) {

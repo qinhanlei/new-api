@@ -67,9 +67,9 @@ export function useBillingRates(userId = 0, modelName?: string) {
     mutationFn: async (
       changes: BillingRateChange[]
     ): Promise<BillingRateConfig> => {
-      const response = await api.patch(path, { changes }, { params })
+      const response = await api.post(path, { changes }, { params })
       const data: BillingRateConfig = requireServerSuccess(response.data).data
-      // PATCH returns the rule snapshot only. Keep the catalog until the next GET.
+      // Saving returns the rule snapshot only. Keep the catalog until the next GET.
       if (includeModels) {
         return { ...data, billing_models: query.data?.billing_models }
       }
