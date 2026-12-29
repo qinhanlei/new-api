@@ -276,7 +276,10 @@ function RateForm(props: {
   return (
     <section
       aria-label={t(props.userId ? 'User model rates' : 'Global model rates')}
-      className='min-w-0 space-y-3'
+      className={cn(
+        'min-w-0 space-y-3',
+        globalList && 'flex min-h-0 flex-1 flex-col'
+      )}
     >
       <p className='text-muted-foreground text-xs'>
         {t(
@@ -398,8 +401,7 @@ function RateForm(props: {
       <div
         className={cn(
           'flex flex-wrap items-center justify-end gap-2',
-          globalList &&
-            'bg-background sticky -bottom-4 z-10 border-t py-2 sm:-bottom-5'
+          globalList && 'shrink-0 border-t pt-2'
         )}
       >
         {dirty && (

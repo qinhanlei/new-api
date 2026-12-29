@@ -1159,7 +1159,7 @@ test('asset pagination keeps the true total while limiting page navigation and r
   )
   await screen.findByText('Avatar')
   expect(screen.getByRole('button', { name: 'Go to next page' })).toBeDisabled()
-  await user.click(screen.getByRole('combobox', { name: '' }))
+  await user.click(screen.getByRole('combobox', { name: 'Rows per page' }))
   await user.click(screen.getByRole('option', { name: '30' }))
   await waitFor(() =>
     expect(post).toHaveBeenLastCalledWith(

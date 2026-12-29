@@ -27,7 +27,7 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, expect, it, vi } from 'vitest'
 
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import {
@@ -598,7 +598,9 @@ it('lists inherited billing models once, preserves exact rules and finds aliases
     '/api/option/billing_rates',
     expect.objectContaining({ params: { include_models: true } })
   )
-  expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('combobox', { name: 'Billing model' })
+  ).not.toBeInTheDocument()
   expect(screen.getByLabelText('Rate for legacy')).toHaveValue('0')
   expect(screen.queryByLabelText('Rate for retired')).not.toBeInTheDocument()
   expect(screen.queryByLabelText('Rate for model-a')).not.toBeInTheDocument()
@@ -616,9 +618,102 @@ it('lists inherited billing models once, preserves exact rules and finds aliases
   expect(screen.queryByLabelText('Rate for legacy')).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: /^Configured/ }))
   expect(screen.getByText('No matching models')).toBeVisible()
+  const pager = screen.getByRole('navigation', { name: 'Page' })
+  expect(within(pager).getByText('0')).toBeVisible()
+  expect(
+    within(pager).getByRole('combobox', { name: 'Rows per page' })
+  ).toBeEnabled()
+  expect(
+    within(pager).getByRole('button', { name: 'Go to next page' })
+  ).toBeDisabled()
   await user.clear(screen.getByRole('textbox', { name: 'Search models' }))
   expect(screen.getByLabelText('Rate for legacy')).toBeVisible()
   expect(screen.queryByText(longName)).not.toBeInTheDocument()
+})
+
+it('keeps pagination below the rates and lets a single page shrink back to multiple pages', async () => {
+  const names = Array.from({ length: 21 }, (_, i) => `model-${100 + i}`)
+  const { user } = renderGlobalRates({
+    billing_models: Object.fromEntries(names.map((name) => [name, name])),
+    rules: [],
+  })
+  const table = await screen.findByRole('table', { name: 'Billing rates' })
+  const pager = screen.getByRole('navigation', { name: 'Page' })
+  expect(within(pager).getByText('21')).toBeVisible()
+  expect(table).toAppearBefore(pager)
+  expect(pager).toAppearBefore(
+    screen.getByRole('button', { name: 'Save rates' })
+  )
+  const size = within(pager).getByRole('combobox', { name: 'Rows per page' })
+  expect(size).toHaveTextContent('20')
+  const list = table.closest<HTMLElement>('.overflow-y-auto')
+  assert(list)
+  // Leave room for both footer rows on short landscape screens.
+  expect(list).toHaveClass('min-h-16', 'flex-1')
+  const revealRow = vi.spyOn(HTMLElement.prototype, 'scrollIntoView')
+  list.scrollTop = 200
+  await user.click(
+    within(pager).getByRole('button', { name: 'Go to last page' })
+  )
+  expect(list.scrollTop).toBe(0)
+  expect(revealRow.mock.contexts).toContain(
+    screen.getByLabelText('Rate for model-120')
+  )
+  await user.type(screen.getByLabelText('Rate for model-120'), '0.5')
+  await user.click(screen.getByRole('checkbox', { name: 'Select model-120' }))
+  await user.click(size)
+  await user.click(screen.getByRole('option', { name: '50' }))
+  expect(size).toHaveTextContent('50')
+  expect(screen.getByLabelText('Rate for model-100')).toBeVisible()
+  expect(screen.getByLabelText('Rate for model-120')).toHaveValue('0.5')
+  expect(
+    within(pager).getByRole('button', { name: 'Go to next page' })
+  ).toBeDisabled()
+  await user.click(size)
+  await user.click(screen.getByRole('option', { name: '10' }))
+  expect(screen.queryByLabelText('Rate for model-110')).not.toBeInTheDocument()
+  await user.click(within(pager).getByRole('button', { name: /Go to page 3/ }))
+  expect(screen.getByLabelText('Rate for model-120')).toHaveValue('0.5')
+  expect(
+    screen.getByRole('checkbox', { name: 'Select model-120' })
+  ).toBeChecked()
+  await user.type(screen.getByRole('textbox', { name: 'Search models' }), '100')
+  expect(screen.getByLabelText('Rate for model-100')).toBeVisible()
+  expect(size).toHaveTextContent('10')
+})
+
+it('uses ten rows on mobile and focuses an invalid custom model on its own page', async () => {
+  const matchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...matchMedia(query),
+    matches: query === '(max-width: 640px)',
+  }))
+  const { user } = renderGlobalRates({
+    billing_models: Object.fromEntries(
+      Array.from({ length: 10 }, (_, i) => [i, `model-${i}`])
+    ),
+    rules: [],
+  })
+  const open = await screen.findByRole('button', { name: 'Add custom model' })
+  const size = screen.getByRole('combobox', { name: 'Rows per page' })
+  expect(size).toHaveTextContent('10')
+  expect(size.closest('.flex-wrap')).toContainElement(
+    screen.getByRole('button', { name: 'Go to next page' })
+  )
+  await user.click(open)
+  await user.type(
+    screen.getByRole('textbox', { name: 'Billing model' }),
+    'custom{Enter}'
+  )
+  const input = screen.getByLabelText('Rate for custom')
+  expect(input).toHaveFocus()
+  await user.type(input, '101')
+  await user.click(screen.getByRole('button', { name: 'Go to previous page' }))
+  expect(screen.getByLabelText('Rate for model-0')).toBeVisible()
+  await user.click(
+    within(screen.getByRole('alert')).getByRole('button', { name: 'View' })
+  )
+  expect(screen.getByLabelText('Rate for custom')).toHaveFocus()
 })
 
 it('preserves changes across pages, submits only edited names with versions and keeps the catalog after saving', async () => {

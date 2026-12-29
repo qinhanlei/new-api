@@ -16,7 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import type { UseFieldArrayReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -33,6 +40,7 @@ import {
   SEGMENTED_SWITCH_CLASS,
   SEGMENTED_SWITCH_ITEM_CLASS,
 } from '@/features/task-plugins/components/plugin-kind-switch'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
@@ -42,8 +50,6 @@ import {
 } from './billing-rate-table'
 import type { BillingRatesFormValues } from './rates'
 import type { BillingRateConfig } from './types'
-
-const pageSize = 20
 
 export function GlobalRateList(
   props: {
@@ -60,7 +66,13 @@ export function GlobalRateList(
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [filter, setFilter] = useState('')
   const [status, setStatus] = useState('all')
-  const [page, setPage] = useState(0)
+  const isMobile = useMediaQuery('(max-width: 640px)')
+  const [pagination, setPagination] = useState({
+    pageIndex: 0,
+    pageSize: isMobile ? 10 : 20,
+  })
+  const listRef = useRef<HTMLDivElement>(null)
+  const revealPage = useRef(false)
   const [adding, setAdding] = useState(false)
   const [customName, setCustomName] = useState('')
   const [focusTarget, setFocusTarget] = useState<{ index: number }>()
@@ -102,8 +114,9 @@ export function GlobalRateList(
       return [{ ...field, index }]
     })
   }, [props.fields, configured, filter, models, status])
+  const { pageSize } = pagination
   const pageIndex = Math.min(
-    page,
+    pagination.pageIndex,
     Math.max(0, Math.ceil(rows.length / pageSize) - 1)
   )
   const { table } = useDataTable({
@@ -111,18 +124,29 @@ export function GlobalRateList(
     data: rows,
     pagination: { pageIndex, pageSize },
     onPaginationChange: (update) => {
-      const next =
+      revealPage.current = true
+      setPagination(
         typeof update === 'function' ? update({ pageIndex, pageSize }) : update
-      setPage(next.pageIndex)
+      )
     },
     autoResetPageIndex: false,
     manualFiltering: true,
     manualSorting: true,
   })
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!revealPage.current || !list) return
+    revealPage.current = false
+    list.scrollTop = 0
+    // On short screens the filters and batch actions can fill the viewport.
+    list
+      .querySelector('tbody input[name]')
+      ?.scrollIntoView({ block: 'nearest' })
+  }, [pagination])
   const showRow = (index: number) => {
     setFilter('')
     setStatus('all')
-    setPage(Math.floor(index / pageSize))
+    setPagination({ pageIndex: Math.floor(index / pageSize), pageSize })
     setFocusTarget({ index })
   }
   useEffect(() => {
@@ -159,8 +183,11 @@ export function GlobalRateList(
   ]
   const invalidIndex = props.invalidIndex
   const visibleRows = table.getRowModel().rows.map((row) => row.original)
-  return (
-    <>
+  const list = (
+    <div
+      ref={listRef}
+      className='-mx-1 min-h-16 flex-1 space-y-3 overflow-y-auto p-1'
+    >
       <Collapsible open={adding} onOpenChange={setAdding}>
         <div className='flex flex-wrap items-center gap-2'>
           <Input
@@ -170,7 +197,7 @@ export function GlobalRateList(
             value={filter}
             onChange={(event) => {
               setFilter(event.target.value)
-              setPage(0)
+              setPagination({ pageIndex: 0, pageSize })
             }}
           />
           <ToggleGroup
@@ -180,7 +207,7 @@ export function GlobalRateList(
               const next = values.find((value) => value !== status)
               if (next) {
                 setStatus(next)
-                setPage(0)
+                setPagination({ pageIndex: 0, pageSize })
               }
             }}
             spacing={1}
@@ -264,10 +291,15 @@ export function GlobalRateList(
             </Button>
           </div>
         )}
-      {table.getPageCount() > 1 && (
-        <DataTablePagination table={table} compact />
-      )}
       <BillingRateTable {...props.tableProps} rows={visibleRows} />
+    </div>
+  )
+  return (
+    <>
+      {list}
+      <nav aria-label={t('Page')} className='shrink-0 border-t pt-2'>
+        <DataTablePagination table={table} wrap />
+      </nav>
     </>
   )
 }
